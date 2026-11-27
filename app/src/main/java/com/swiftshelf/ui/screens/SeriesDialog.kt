@@ -1,10 +1,11 @@
 package com.swiftshelf.ui.screens
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -12,7 +13,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -21,15 +25,33 @@ import androidx.compose.ui.window.DialogProperties
 import coil.compose.rememberAsyncImagePainter
 import com.swiftshelf.data.model.SeriesBookItem
 import com.swiftshelf.data.model.SeriesWithBooks
+import kotlinx.coroutines.delay
 
 @Composable
 fun SeriesDialog(
     series: SeriesWithBooks,
     hostUrl: String,
-    apiToken: String,
     onDismiss: () -> Unit,
-    onBookClick: (String) -> Unit  // Pass book ID for fetching full details
+    onBookClick: (String) -> Unit
 ) {
+    val firstBookFocusRequester = remember { FocusRequester() }
+    val sortedBooks = remember(series.books) {
+        series.books
+            ?.sortedBy { it.media?.metadata?.series?.sequence?.toDoubleOrNull() ?: Double.MAX_VALUE }
+            ?: emptyList()
+    }
+
+    LaunchedEffect(sortedBooks) {
+        if (sortedBooks.isNotEmpty()) {
+            delay(100)
+            try {
+                firstBookFocusRequester.requestFocus()
+            } catch (_: IllegalStateException) {
+                // Not attached yet
+            }
+        }
+    }
+
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
@@ -38,9 +60,8 @@ fun SeriesDialog(
             modifier = Modifier.fillMaxSize(),
             contentAlignment = Alignment.Center
         ) {
-            // Blurred background using first book's cover
-            val firstBookCover = series.books?.firstOrNull()?.let { book ->
-                "$hostUrl/api/items/${book.id}/cover?token=$apiToken"
+            val firstBookCover = sortedBooks.firstOrNull()?.let { book ->
+                "$hostUrl/api/items/${book.id}/cover"
             }
 
             if (firstBookCover != null) {
@@ -55,7 +76,6 @@ fun SeriesDialog(
                 )
             }
 
-            // Content card
             Card(
                 modifier = Modifier
                     .fillMaxWidth(0.75f)
@@ -68,19 +88,17 @@ fun SeriesDialog(
                         .padding(32.dp)
                         .fillMaxSize()
                 ) {
-                    // Series title
                     Text(
                         text = series.name,
                         style = MaterialTheme.typography.headlineMedium,
                         fontWeight = FontWeight.Bold
                     )
 
-                    // Book count and duration
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(16.dp),
                         modifier = Modifier.padding(vertical = 8.dp)
                     ) {
-                        val count = series.books?.size ?: 0
+                        val count = sortedBooks.size
                         if (count > 0) {
                             Text(
                                 text = "$count books",
@@ -88,7 +106,7 @@ fun SeriesDialog(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
-                        series.totalDuration?.let { duration ->
+                        series.totalDuration?.takeIf { it > 0.0 }?.let { duration ->
                             val hours = (duration / 3600).toInt()
                             val minutes = ((duration % 3600) / 60).toInt()
                             Text(
@@ -99,8 +117,7 @@ fun SeriesDialog(
                         }
                     }
 
-                    // Description
-                    series.description?.let { desc ->
+                    series.description?.takeIf { it.isNotBlank() }?.let { desc ->
                         Text(
                             text = desc,
                             style = MaterialTheme.typography.bodyMedium,
@@ -112,7 +129,6 @@ fun SeriesDialog(
 
                     Spacer(modifier = Modifier.height(16.dp))
 
-                    // Books list
                     Text(
                         text = "Books in Series",
                         style = MaterialTheme.typography.titleMedium,
@@ -124,16 +140,11 @@ fun SeriesDialog(
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                         modifier = Modifier.weight(1f)
                     ) {
-                        // Sort by series sequence
-                        val sortedBooks = series.books
-                            ?.sortedBy { it.media?.metadata?.series?.sequence?.toDoubleOrNull() ?: Double.MAX_VALUE }
-                            ?: emptyList()
-
-                        items(sortedBooks) { book ->
+                        itemsIndexed(sortedBooks, key = { _, book -> book.id }) { index, book ->
                             SeriesBookCard(
                                 book = book,
                                 hostUrl = hostUrl,
-                                apiToken = apiToken,
+                                focusRequester = if (index == 0) firstBookFocusRequester else null,
                                 onClick = { onBookClick(book.id) }
                             )
                         }
@@ -148,40 +159,38 @@ fun SeriesDialog(
 private fun SeriesBookCard(
     book: SeriesBookItem,
     hostUrl: String,
-    apiToken: String,
+    focusRequester: FocusRequester? = null,
     onClick: () -> Unit
 ) {
     var isFocused by remember { mutableStateOf(false) }
-    val coverUrl = "$hostUrl/api/items/${book.id}/cover?token=$apiToken"
-
-    // Get sequence number from series metadata
+    val coverUrl = "$hostUrl/api/items/${book.id}/cover"
     val sequence = book.media?.metadata?.series?.sequence
 
     Surface(
         onClick = onClick,
         modifier = Modifier
             .fillMaxWidth()
+            .then(focusRequester?.let { Modifier.focusRequester(it) } ?: Modifier)
             .onFocusChanged { isFocused = it.isFocused },
         shape = RoundedCornerShape(12.dp),
-        color = if (isFocused) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant
+        color = if (isFocused) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+        border = if (isFocused) BorderStroke(2.5.dp, Color.White) else null
     ) {
         Row(
             modifier = Modifier.padding(12.dp),
             horizontalArrangement = Arrangement.spacedBy(12.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            // Sequence number
             sequence?.let {
                 Text(
                     text = "#$it",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold,
                     color = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.width(40.dp)
+                    modifier = Modifier.width(44.dp)
                 )
             }
 
-            // Cover
             Image(
                 painter = rememberAsyncImagePainter(coverUrl),
                 contentDescription = book.media?.metadata?.title,
@@ -192,7 +201,6 @@ private fun SeriesBookCard(
                 contentScale = ContentScale.Crop
             )
 
-            // Info
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = book.media?.metadata?.title ?: "Unknown",
@@ -201,7 +209,15 @@ private fun SeriesBookCard(
                     color = if (isFocused) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant
                 )
 
-                book.media?.duration?.let { duration ->
+                book.media?.metadata?.authorName?.takeIf { it.isNotBlank() }?.let { author ->
+                    Text(
+                        text = author,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (isFocused) MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f) else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                book.media?.duration?.takeIf { it > 0.0 }?.let { duration ->
                     val hours = (duration / 3600).toInt()
                     val minutes = ((duration % 3600) / 60).toInt()
                     Text(

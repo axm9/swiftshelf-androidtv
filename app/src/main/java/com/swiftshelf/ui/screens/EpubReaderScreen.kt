@@ -4,8 +4,9 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -14,94 +15,110 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.ChevronLeft
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.List
+import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.swiftshelf.data.model.EpubTheme
 import com.swiftshelf.data.model.LibraryFile
 import com.swiftshelf.data.model.LibraryItem
 import com.swiftshelf.epub.EPUBParser
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
-import okhttp3.OkHttpClient
-import okhttp3.Request
 
+@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 fun EpubReaderScreen(
     item: LibraryItem,
     ebookFile: LibraryFile,
-    hostUrl: String,
-    apiToken: String,
+    initialSpreadIndex: Int = 0,
+    theme: EpubTheme = EpubTheme.OLED_DARK,
+    fontSizeSp: Int = 18,
+    downloadEbook: suspend (itemId: String, ebookIno: String) -> Result<ByteArray>,
+    onSpreadChanged: (Int) -> Unit = {},
+    onThemeChange: (EpubTheme) -> Unit = {},
+    onFontSizeChange: (Int) -> Unit = {},
     onDismiss: () -> Unit
 ) {
-    // Sepia color scheme
-    val sepiaBackground = Color(0xFFF2E8D2)
-    val sepiaText = Color(0xFF45382C)
-
-    // State
-    var isLoading by remember { mutableStateOf(true) }
-    var errorMessage by remember { mutableStateOf<String?>(null) }
-    var paginatedPages by remember { mutableStateOf<List<String>>(emptyList()) }
-    var tocChapters by remember { mutableStateOf<List<EPUBParser.TOCChapter>>(emptyList()) }
-    var spineToPageMap by remember { mutableStateOf<Map<String, Int>>(emptyMap()) }
-    var currentPage by remember { mutableIntStateOf(0) }
-    var showChapterMenu by remember { mutableStateOf(false) }
-
-    // Handle back button properly on Android TV
-    BackHandler(enabled = true) {
-        if (showChapterMenu) {
-            showChapterMenu = false
-        } else {
-            onDismiss()
-        }
+    val bgColor = when (theme) {
+        EpubTheme.OLED_DARK -> Color.Black
+        EpubTheme.SEPIA -> Color(0xFFF2E8D2)
+        EpubTheme.LIGHT -> Color(0xFFFAFAFA)
+    }
+    val textColor = when (theme) {
+        EpubTheme.OLED_DARK -> Color(0xFFDCDCDC)
+        EpubTheme.SEPIA -> Color(0xFF45382C)
+        EpubTheme.LIGHT -> Color(0xFF1F1F1F)
     }
 
-    // Page dimensions for pagination
-    val pageHeight = 800f
-    val lineHeight = 30f
-    val charsPerLine = 70
+    var isLoading by remember { mutableStateOf(true) }
+    var errorMessage by remember { mutableStateOf<String?>(null) }
+    var parsedContent by remember { mutableStateOf<EPUBParser.EPUBContent?>(null) }
+    var paginatedPages by remember { mutableStateOf<List<String>>(emptyList()) }
+    var spineToPageMap by remember { mutableStateOf<Map<String, Int>>(emptyMap()) }
+    var spreadIndex by remember(item.id) { mutableIntStateOf(initialSpreadIndex.coerceAtLeast(0)) }
+    var showChapterMenu by remember { mutableStateOf(false) }
 
-    // Load EPUB on launch
+    val pageAreaFocusRequester = remember { FocusRequester() }
+
+    // Persist reading position whenever spread changes
+    LaunchedEffect(spreadIndex) {
+        onSpreadChanged(spreadIndex)
+    }
+
+    BackHandler(enabled = true) {
+        if (showChapterMenu) showChapterMenu = false else onDismiss()
+    }
+
     LaunchedEffect(item.id, ebookFile.ino) {
         try {
             isLoading = true
             errorMessage = null
 
-            val ebookData = withContext(Dispatchers.IO) {
-                downloadEbook(hostUrl, item.id, ebookFile.ino ?: "", apiToken)
+            val ino = ebookFile.ino
+            if (ino.isNullOrBlank()) {
+                errorMessage = "Ebook file identifier is missing"
+                isLoading = false
+                return@LaunchedEffect
             }
 
-            if (ebookData != null) {
-                val epubContent = withContext(Dispatchers.Default) {
-                    EPUBParser.parse(ebookData)
-                }
-
-                tocChapters = epubContent.tocChapters
-
-                // Paginate content
-                val (pages, spineMap) = withContext(Dispatchers.Default) {
-                    paginateContent(epubContent.spineItems, pageHeight, lineHeight, charsPerLine)
-                }
-
-                paginatedPages = pages
-                spineToPageMap = spineMap
-            } else {
-                errorMessage = "Failed to download ebook"
+            val downloadResult = downloadEbook(item.id, ino)
+            val ebookData = downloadResult.getOrNull()
+            if (ebookData == null) {
+                errorMessage = downloadResult.exceptionOrNull()?.message ?: "Failed to download ebook"
+                isLoading = false
+                return@LaunchedEffect
             }
 
+            val epubContent = withContext(Dispatchers.Default) { EPUBParser.parse(ebookData) }
+            if (epubContent.spineItems.isEmpty()) {
+                errorMessage = "This EPUB contains no readable text chapters"
+                isLoading = false
+                return@LaunchedEffect
+            }
+
+            parsedContent = epubContent
             isLoading = false
         } catch (e: Exception) {
             errorMessage = "Error loading ebook: ${e.message}"
@@ -109,134 +126,162 @@ fun EpubReaderScreen(
         }
     }
 
-    Box(
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
-            .background(sepiaBackground)
+            .background(bgColor)
+            .focusProperties { exit = { FocusRequester.Cancel } }
+            .focusGroup()
     ) {
+        // Compute responsive pagination accounting for dynamic font size
+        val scaleFactor = fontSizeSp / 18f
+        val panelWidthDp = ((maxWidth.value - 84f) / 2f - 60f).coerceAtLeast(240f)
+        val panelHeightDp = (maxHeight.value - 150f).coerceAtLeast(240f)
+        val charsPerLine = (panelWidthDp / (10.2f * scaleFactor)).toInt().coerceIn(28, 95)
+        val linesPerPage = (panelHeightDp / (26f * scaleFactor)).toInt().coerceIn(8, 42)
+
+        LaunchedEffect(parsedContent, charsPerLine, linesPerPage) {
+            val content = parsedContent ?: return@LaunchedEffect
+            val (pages, spineMap) = withContext(Dispatchers.Default) {
+                paginateContent(content.spineItems, linesPerPage, charsPerLine)
+            }
+            paginatedPages = pages
+            spineToPageMap = spineMap
+            val maxSpread = pages.size / 2
+            if (spreadIndex > maxSpread) spreadIndex = maxSpread
+        }
+
+        LaunchedEffect(isLoading, errorMessage, showChapterMenu) {
+            if (!isLoading && errorMessage == null && !showChapterMenu) {
+                delay(100)
+                try { pageAreaFocusRequester.requestFocus() } catch (_: IllegalStateException) {}
+            }
+        }
+
+        val maxSpread = paginatedPages.size / 2
+        val leftPageNumber = spreadIndex * 2 - 1
+        val rightPageNumber = spreadIndex * 2
+
         when {
             isLoading -> {
-                // Loading state
                 Column(
                     modifier = Modifier.align(Alignment.Center),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(20.dp)
                 ) {
-                    CircularProgressIndicator(color = sepiaText)
-                    Text(
-                        text = "Loading ebook...",
-                        color = sepiaText,
-                        fontSize = 18.sp
-                    )
+                    CircularProgressIndicator(color = textColor)
+                    Text("Loading ebook...", color = textColor, fontSize = 18.sp)
                 }
             }
 
             errorMessage != null -> {
-                // Error state
+                val errorButtonFocus = remember { FocusRequester() }
+                LaunchedEffect(Unit) {
+                    delay(100)
+                    try { errorButtonFocus.requestFocus() } catch (_: IllegalStateException) {}
+                }
                 Column(
-                    modifier = Modifier
-                        .align(Alignment.Center)
-                        .padding(48.dp),
+                    modifier = Modifier.align(Alignment.Center).padding(48.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(16.dp)
                 ) {
-                    Text(
-                        text = "Error Loading Ebook",
-                        color = sepiaText,
-                        fontSize = 24.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Text(
-                        text = errorMessage ?: "",
-                        color = sepiaText.copy(alpha = 0.7f),
-                        fontSize = 16.sp
-                    )
+                    Text("Error Loading Ebook", color = textColor, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                    Text(errorMessage ?: "", color = textColor.copy(alpha = 0.75f), fontSize = 16.sp)
                     Button(
                         onClick = onDismiss,
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = sepiaText,
-                            contentColor = sepiaBackground
-                        )
-                    ) {
-                        Text("Go Back")
-                    }
+                        modifier = Modifier.focusRequester(errorButtonFocus),
+                        colors = ButtonDefaults.buttonColors(containerColor = textColor, contentColor = bgColor)
+                    ) { Text("Go Back") }
                 }
             }
 
             else -> {
-                // Reader content
-                Column(
-                    modifier = Modifier.fillMaxSize()
-                ) {
-                    // Two-panel layout
+                Column(modifier = Modifier.fillMaxSize()) {
+                    // Focusable two-page spread: press D-pad Left / Right directly to flip pages!
+                    var readingAreaFocused by remember { mutableStateOf(false) }
                     Row(
                         modifier = Modifier
                             .weight(1f)
-                            .padding(horizontal = 40.dp, vertical = 20.dp)
+                            .padding(horizontal = 40.dp, vertical = 14.dp)
+                            .focusRequester(pageAreaFocusRequester)
+                            .onFocusChanged { readingAreaFocused = it.isFocused }
+                            .onPreviewKeyEvent { event ->
+                                if (event.type == KeyEventType.KeyDown) {
+                                    when (event.key) {
+                                        Key.DirectionLeft, Key.PageUp -> {
+                                            if (spreadIndex > 0) spreadIndex -= 1
+                                            true
+                                        }
+                                        Key.DirectionRight, Key.PageDown -> {
+                                            if (spreadIndex < maxSpread) spreadIndex += 1
+                                            true
+                                        }
+                                        else -> false
+                                    }
+                                } else false
+                            }
+                            .focusable()
                     ) {
-                        // Left page (even page numbers - currentPage - 1)
                         PagePanel(
-                            pageNumber = currentPage - 1,
+                            pageNumber = leftPageNumber,
                             pages = paginatedPages,
                             item = item,
-                            sepiaText = sepiaText,
-                            pageHeight = pageHeight,
+                            textColor = textColor,
+                            fontSizeSp = fontSizeSp,
                             modifier = Modifier.weight(1f)
                         )
 
-                        // Divider
                         Box(
                             modifier = Modifier
                                 .width(2.dp)
                                 .fillMaxHeight()
-                                .background(sepiaText.copy(alpha = 0.2f))
+                                .background(textColor.copy(alpha = if (readingAreaFocused) 0.35f else 0.18f))
                         )
 
-                        // Right page (odd page numbers - currentPage)
                         PagePanel(
-                            pageNumber = currentPage,
+                            pageNumber = rightPageNumber,
                             pages = paginatedPages,
                             item = item,
-                            sepiaText = sepiaText,
-                            pageHeight = pageHeight,
+                            textColor = textColor,
+                            fontSizeSp = fontSizeSp,
                             modifier = Modifier.weight(1f)
                         )
                     }
 
-                    // Navigation buttons at bottom
-                    NavigationBar(
-                        currentPage = currentPage,
-                        totalPages = paginatedPages.size,
-                        sepiaText = sepiaText,
-                        sepiaBackground = sepiaBackground,
-                        onPreviousPage = {
-                            if (currentPage > 1) {
-                                currentPage -= 2
-                            }
+                    // Bottom toolbar (Chapters, Theme, A-, A+, Page indicator, Close)
+                    ReaderNavigationBar(
+                        canGoPrevious = spreadIndex > 0,
+                        canGoNext = spreadIndex < maxSpread,
+                        pageIndicator = if (paginatedPages.isNotEmpty()) {
+                            "◀/▶ Page ${(rightPageNumber + 1).coerceAtMost(paginatedPages.size)} / ${paginatedPages.size}"
+                        } else "",
+                        theme = theme,
+                        fontSizeSp = fontSizeSp,
+                        textColor = textColor,
+                        bgColor = bgColor,
+                        onPreviousPage = { if (spreadIndex > 0) spreadIndex -= 1 },
+                        onNextPage = { if (spreadIndex < maxSpread) spreadIndex += 1 },
+                        onShowChapters = { showChapterMenu = true },
+                        onCycleTheme = {
+                            val entries = EpubTheme.entries
+                            val next = entries[(entries.indexOf(theme) + 1) % entries.size]
+                            onThemeChange(next)
                         },
-                        onNextPage = {
-                            if (currentPage < paginatedPages.size - 1) {
-                                currentPage += 2
-                            }
-                        },
-                        onShowChapters = { showChapterMenu = true }
+                        onDecreaseFont = { onFontSizeChange(fontSizeSp - 2) },
+                        onIncreaseFont = { onFontSizeChange(fontSizeSp + 2) },
+                        onClose = onDismiss
                     )
                 }
 
-                // Chapter menu overlay
-                AnimatedVisibility(
-                    visible = showChapterMenu,
-                    enter = fadeIn(),
-                    exit = fadeOut()
-                ) {
-                    ChapterMenuOverlay(
-                        tocChapters = tocChapters,
+                AnimatedVisibility(visible = showChapterMenu, enter = fadeIn(), exit = fadeOut()) {
+                    EpubChapterMenuOverlay(
+                        tocChapters = parsedContent?.tocChapters ?: emptyList(),
                         spineToPageMap = spineToPageMap,
-                        sepiaText = sepiaText,
-                        sepiaBackground = sepiaBackground,
+                        textColor = textColor,
+                        bgColor = if (theme == EpubTheme.OLED_DARK) Color(0xFF141414) else bgColor,
                         onChapterSelected = { tocChapter ->
                             spineToPageMap[tocChapter.href]?.let { startPage ->
-                                currentPage = startPage + 1
+                                spreadIndex = ((startPage + 1) / 2).coerceIn(0, maxSpread)
                             }
                             showChapterMenu = false
                         },
@@ -253,243 +298,246 @@ private fun PagePanel(
     pageNumber: Int,
     pages: List<String>,
     item: LibraryItem,
-    sepiaText: Color,
-    pageHeight: Float,
+    textColor: Color,
+    fontSizeSp: Int,
     modifier: Modifier = Modifier
 ) {
     Box(modifier = modifier.fillMaxHeight()) {
         when {
             pageNumber < 0 -> {
-                // Cover/title page
                 Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(40.dp),
+                    modifier = Modifier.fillMaxSize().padding(40.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center
                 ) {
                     Text(
                         text = item.media?.metadata?.title ?: "Unknown",
-                        color = sepiaText,
-                        fontSize = 36.sp,
+                        color = textColor,
+                        fontSize = 32.sp,
                         fontWeight = FontWeight.Bold,
                         modifier = Modifier.padding(bottom = 16.dp)
                     )
-                    item.media?.metadata?.authors?.firstOrNull()?.name?.let { author ->
-                        Text(
-                            text = author,
-                            color = sepiaText.copy(alpha = 0.7f),
-                            fontSize = 24.sp
-                        )
+                    item.media?.metadata?.getAuthorDisplayName()?.let { author ->
+                        Text(text = author, color = textColor.copy(alpha = 0.75f), fontSize = 22.sp)
                     }
                 }
             }
 
             pageNumber < pages.size -> {
-                // Page content
-                Column(
-                    modifier = Modifier.fillMaxSize()
-                ) {
+                val scrollState = key(pageNumber) { rememberScrollState() }
+                Column(modifier = Modifier.fillMaxSize()) {
                     Text(
                         text = pages[pageNumber],
-                        color = sepiaText,
-                        fontSize = 18.sp,
-                        lineHeight = 26.sp,
+                        color = textColor,
+                        fontSize = fontSizeSp.sp,
+                        lineHeight = (fontSizeSp + 8).sp,
                         modifier = Modifier
                             .weight(1f)
-                            .padding(horizontal = 30.dp, vertical = 20.dp)
-                            .verticalScroll(rememberScrollState())
+                            .padding(horizontal = 28.dp, vertical = 14.dp)
+                            .verticalScroll(scrollState)
                     )
-
-                    // Page number
                     Text(
                         text = "${pageNumber + 1}",
-                        color = sepiaText.copy(alpha = 0.5f),
-                        fontSize = 14.sp,
-                        modifier = Modifier
-                            .align(Alignment.CenterHorizontally)
-                            .padding(bottom = 20.dp)
+                        color = textColor.copy(alpha = 0.5f),
+                        fontSize = 13.sp,
+                        modifier = Modifier.align(Alignment.CenterHorizontally).padding(bottom = 8.dp)
                     )
                 }
             }
 
-            else -> {
-                // Empty page beyond content
-                Spacer(modifier = Modifier.fillMaxSize())
-            }
+            else -> Spacer(modifier = Modifier.fillMaxSize())
         }
     }
 }
 
 @Composable
-private fun NavigationBar(
-    currentPage: Int,
-    totalPages: Int,
-    sepiaText: Color,
-    sepiaBackground: Color,
+private fun ReaderNavigationBar(
+    canGoPrevious: Boolean,
+    canGoNext: Boolean,
+    pageIndicator: String,
+    theme: EpubTheme,
+    fontSizeSp: Int,
+    textColor: Color,
+    bgColor: Color,
     onPreviousPage: () -> Unit,
     onNextPage: () -> Unit,
-    onShowChapters: () -> Unit
+    onShowChapters: () -> Unit,
+    onCycleTheme: () -> Unit,
+    onDecreaseFont: () -> Unit,
+    onIncreaseFont: () -> Unit,
+    onClose: () -> Unit
 ) {
-    var leftFocused by remember { mutableStateOf(false) }
-    var rightFocused by remember { mutableStateOf(false) }
-    var chaptersFocused by remember { mutableStateOf(false) }
-
     Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 40.dp, vertical = 15.dp),
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 40.dp, vertical = 10.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        // Left arrow button
-        IconButton(
-            onClick = onPreviousPage,
-            enabled = currentPage > 1,
-            modifier = Modifier
-                .size(60.dp)
-                .clip(RoundedCornerShape(8.dp))
-                .background(if (leftFocused) sepiaText else Color.Transparent)
-                .onFocusChanged { leftFocused = it.isFocused }
-                .focusable()
-        ) {
-            Icon(
-                Icons.Default.ChevronLeft,
-                contentDescription = "Previous page",
-                tint = if (leftFocused) sepiaBackground else sepiaText.copy(alpha = if (currentPage > 1) 0.5f else 0.2f),
-                modifier = Modifier.size(30.dp)
-            )
+        ReaderIconButton(Icons.Default.ChevronLeft, "Previous", canGoPrevious, textColor, bgColor, onPreviousPage)
+
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+            ReaderChip(icon = Icons.AutoMirrored.Filled.List, label = "Chapters", textColor = textColor, bgColor = bgColor, onClick = onShowChapters)
+            ReaderChip(icon = Icons.Default.Palette, label = theme.displayName, textColor = textColor, bgColor = bgColor, onClick = onCycleTheme)
+            ReaderChip(icon = null, label = "A−", textColor = textColor, bgColor = bgColor, onClick = onDecreaseFont)
+            Text("${fontSizeSp}pt", color = textColor.copy(alpha = 0.7f), fontSize = 13.sp)
+            ReaderChip(icon = null, label = "A+", textColor = textColor, bgColor = bgColor, onClick = onIncreaseFont)
+            if (pageIndicator.isNotEmpty()) {
+                Text(pageIndicator, color = textColor.copy(alpha = 0.65f), fontSize = 13.sp, modifier = Modifier.padding(horizontal = 6.dp))
+            }
+            ReaderChip(icon = Icons.Default.Close, label = "Close", textColor = textColor, bgColor = bgColor, onClick = onClose)
         }
 
-        // Chapters button
-        Button(
-            onClick = onShowChapters,
-            colors = ButtonDefaults.buttonColors(
-                containerColor = if (chaptersFocused) sepiaText else sepiaText.copy(alpha = 0.1f),
-                contentColor = if (chaptersFocused) sepiaBackground else sepiaText.copy(alpha = 0.7f)
-            ),
-            modifier = Modifier
-                .onFocusChanged { chaptersFocused = it.isFocused }
-                .focusable()
-        ) {
-            Icon(
-                Icons.Default.List,
-                contentDescription = null,
-                modifier = Modifier.size(20.dp)
-            )
-            Spacer(modifier = Modifier.width(8.dp))
-            Text("Chapters")
-        }
+        ReaderIconButton(Icons.Default.ChevronRight, "Next", canGoNext, textColor, bgColor, onNextPage)
+    }
+}
 
-        // Right arrow button
-        IconButton(
-            onClick = onNextPage,
-            enabled = currentPage < totalPages - 1,
-            modifier = Modifier
-                .size(60.dp)
-                .clip(RoundedCornerShape(8.dp))
-                .background(if (rightFocused) sepiaText else Color.Transparent)
-                .onFocusChanged { rightFocused = it.isFocused }
-                .focusable()
-        ) {
-            Icon(
-                Icons.Default.ChevronRight,
-                contentDescription = "Next page",
-                tint = if (rightFocused) sepiaBackground else sepiaText.copy(alpha = if (currentPage < totalPages - 1) 0.5f else 0.2f),
-                modifier = Modifier.size(30.dp)
-            )
+@Composable
+private fun ReaderIconButton(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    contentDescription: String,
+    enabled: Boolean,
+    textColor: Color,
+    bgColor: Color,
+    onClick: () -> Unit
+) {
+    var focused by remember { mutableStateOf(false) }
+    Surface(
+        onClick = onClick,
+        enabled = enabled,
+        modifier = Modifier.size(48.dp).onFocusChanged { focused = it.isFocused },
+        shape = RoundedCornerShape(10.dp),
+        color = if (focused) textColor else textColor.copy(alpha = if (enabled) 0.12f else 0.04f),
+        border = if (focused) BorderStroke(2.dp, textColor) else null
+    ) {
+        Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
+            Icon(icon, contentDescription, tint = if (focused) bgColor else textColor.copy(alpha = if (enabled) 0.85f else 0.25f), modifier = Modifier.size(28.dp))
         }
     }
 }
 
 @Composable
-private fun ChapterMenuOverlay(
+private fun ReaderChip(
+    icon: androidx.compose.ui.graphics.vector.ImageVector?,
+    label: String,
+    textColor: Color,
+    bgColor: Color,
+    onClick: () -> Unit
+) {
+    var focused by remember { mutableStateOf(false) }
+    Surface(
+        onClick = onClick,
+        modifier = Modifier.onFocusChanged { focused = it.isFocused },
+        shape = RoundedCornerShape(10.dp),
+        color = if (focused) textColor else textColor.copy(alpha = 0.12f),
+        border = if (focused) BorderStroke(2.dp, textColor) else null
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            if (icon != null) {
+                Icon(icon, null, tint = if (focused) bgColor else textColor, modifier = Modifier.size(16.dp))
+            }
+            Text(label, color = if (focused) bgColor else textColor, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+        }
+    }
+}
+
+@OptIn(ExperimentalComposeUiApi::class)
+@Composable
+private fun EpubChapterMenuOverlay(
     tocChapters: List<EPUBParser.TOCChapter>,
     spineToPageMap: Map<String, Int>,
-    sepiaText: Color,
-    sepiaBackground: Color,
+    textColor: Color,
+    bgColor: Color,
     onChapterSelected: (EPUBParser.TOCChapter) -> Unit,
     onDismiss: () -> Unit
 ) {
     val firstChapterFocusRequester = remember { FocusRequester() }
+    val closeFocusRequester = remember { FocusRequester() }
 
-    // Request focus on first chapter when menu opens
     LaunchedEffect(Unit) {
-        if (tocChapters.isNotEmpty()) {
-            kotlinx.coroutines.delay(100)
-            try {
-                firstChapterFocusRequester.requestFocus()
-            } catch (e: Exception) {
-                // Focus request might fail if not yet attached
-            }
-        }
+        delay(100)
+        try {
+            if (tocChapters.isNotEmpty()) firstChapterFocusRequester.requestFocus()
+            else closeFocusRequester.requestFocus()
+        } catch (_: IllegalStateException) {}
     }
 
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.5f))
-            .clickable(onClick = onDismiss),
+            .background(Color.Black.copy(alpha = 0.65f))
+            .focusProperties { exit = { FocusRequester.Cancel } }
+            .focusGroup(),
         contentAlignment = Alignment.Center
     ) {
         Card(
-            modifier = Modifier
-                .width(600.dp)
-                .heightIn(max = 600.dp)
-                .clickable(enabled = false) { }, // Prevent click-through
+            modifier = Modifier.width(600.dp).heightIn(max = 580.dp),
             shape = RoundedCornerShape(16.dp),
-            colors = CardDefaults.cardColors(containerColor = sepiaBackground)
+            colors = CardDefaults.cardColors(containerColor = bgColor)
         ) {
             Column {
-                // Header
                 Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(16.dp),
+                    modifier = Modifier.fillMaxWidth().padding(16.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        text = "Chapters",
-                        color = sepiaText,
-                        fontSize = 22.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-
-                    IconButton(onClick = onDismiss) {
-                        Icon(
-                            Icons.Default.Close,
-                            contentDescription = "Close",
-                            tint = sepiaText
-                        )
+                    Text("Chapters", color = textColor, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                    var closeFocused by remember { mutableStateOf(false) }
+                    Surface(
+                        onClick = onDismiss,
+                        modifier = Modifier.size(40.dp).focusRequester(closeFocusRequester).onFocusChanged { closeFocused = it.isFocused },
+                        shape = RoundedCornerShape(8.dp),
+                        color = if (closeFocused) textColor else Color.Transparent
+                    ) {
+                        Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
+                            Icon(Icons.Default.Close, "Close", tint = if (closeFocused) bgColor else textColor)
+                        }
                     }
                 }
+                HorizontalDivider(color = textColor.copy(alpha = 0.2f))
 
-                Divider(color = sepiaText.copy(alpha = 0.2f))
-
-                // Chapter list
                 if (tocChapters.isEmpty()) {
-                    Text(
-                        text = "No chapters found",
-                        color = sepiaText.copy(alpha = 0.5f),
-                        modifier = Modifier.padding(24.dp)
-                    )
+                    Text("No chapters found", color = textColor.copy(alpha = 0.55f), modifier = Modifier.padding(24.dp))
                 } else {
-                    LazyColumn(
-                        modifier = Modifier.weight(1f)
-                    ) {
+                    LazyColumn(modifier = Modifier.weight(1f)) {
                         itemsIndexed(tocChapters) { index, chapter ->
-                            ChapterRow(
-                                chapter = chapter,
-                                pageNumber = spineToPageMap[chapter.href],
-                                sepiaText = sepiaText,
-                                isFirst = index == 0,
-                                firstFocusRequester = if (index == 0) firstChapterFocusRequester else null,
-                                onClick = { onChapterSelected(chapter) }
-                            )
-
+                            var isFocused by remember { mutableStateOf(false) }
+                            Surface(
+                                onClick = { onChapterSelected(chapter) },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .then(if (index == 0) Modifier.focusRequester(firstChapterFocusRequester) else Modifier)
+                                    .onFocusChanged { isFocused = it.isFocused },
+                                shape = RoundedCornerShape(8.dp),
+                                color = if (isFocused) textColor else Color.Transparent
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(16.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = chapter.title,
+                                        color = if (isFocused) bgColor else textColor,
+                                        fontSize = 16.sp,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    spineToPageMap[chapter.href]?.let {
+                                        Spacer(modifier = Modifier.width(12.dp))
+                                        Text(
+                                            text = "Page ${it + 1}",
+                                            color = if (isFocused) bgColor.copy(alpha = 0.75f) else textColor.copy(alpha = 0.55f),
+                                            fontSize = 14.sp
+                                        )
+                                    }
+                                }
+                            }
                             if (index < tocChapters.size - 1) {
-                                Divider(color = sepiaText.copy(alpha = 0.1f))
+                                HorizontalDivider(color = textColor.copy(alpha = 0.12f))
                             }
                         }
                     }
@@ -499,155 +547,60 @@ private fun ChapterMenuOverlay(
     }
 }
 
-@Composable
-private fun ChapterRow(
-    chapter: EPUBParser.TOCChapter,
-    pageNumber: Int?,
-    sepiaText: Color,
-    isFirst: Boolean = false,
-    firstFocusRequester: FocusRequester? = null,
-    onClick: () -> Unit
-) {
-    var isFocused by remember { mutableStateOf(false) }
-
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(8.dp))
-            .background(if (isFocused) sepiaText else Color.Transparent)
-            .clickable(onClick = onClick)
-            .onFocusChanged { isFocused = it.isFocused }
-            .then(if (firstFocusRequester != null) Modifier.focusRequester(firstFocusRequester) else Modifier)
-            .focusable()
-            .padding(16.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Text(
-            text = chapter.title,
-            color = if (isFocused) Color(0xFFF2E8D2) else sepiaText,
-            fontSize = 16.sp,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f)
-        )
-
-        pageNumber?.let {
-            Text(
-                text = "Page ${it + 1}",
-                color = if (isFocused) Color(0xFFF2E8D2).copy(alpha = 0.7f) else sepiaText.copy(alpha = 0.5f),
-                fontSize = 14.sp
-            )
-        }
-    }
-}
-
-/**
- * Download ebook from server
- */
-private suspend fun downloadEbook(
-    hostUrl: String,
-    itemId: String,
-    ebookIno: String,
-    apiToken: String
-): ByteArray? = withContext(Dispatchers.IO) {
-    try {
-        val client = OkHttpClient()
-        val request = Request.Builder()
-            .url("$hostUrl/api/items/$itemId/ebook/$ebookIno")
-            .addHeader("Authorization", "Bearer $apiToken")
-            .build()
-
-        val response = client.newCall(request).execute()
-        if (response.isSuccessful) {
-            response.body?.bytes()
-        } else {
-            null
-        }
-    } catch (e: Exception) {
-        null
-    }
-}
-
-/**
- * Paginate content into pages that fit the screen
- */
 private fun paginateContent(
     spineItems: List<EPUBParser.SpineItem>,
-    pageHeight: Float,
-    lineHeight: Float,
+    linesPerPage: Int,
     charsPerLine: Int
 ): Pair<List<String>, Map<String, Int>> {
     val pages = mutableListOf<String>()
     val spineMap = mutableMapOf<String, Int>()
-    val linesPerPage = (pageHeight / lineHeight).toInt()
+    val safeLinesPerPage = linesPerPage.coerceAtLeast(1)
 
     var currentPageLines = mutableListOf<String>()
     var currentLineCount = 0
 
-    // Helper to commit current line
     fun commitLine(line: String) {
         currentPageLines.add(line)
         currentLineCount++
-
-        if (currentLineCount >= linesPerPage) {
+        if (currentLineCount >= safeLinesPerPage) {
             pages.add(currentPageLines.joinToString("\n"))
             currentPageLines = mutableListOf()
             currentLineCount = 0
         }
     }
 
-    // Helper to handle words that are longer than a line
     fun addWordWithWrap(word: String) {
         if (word.length <= charsPerLine) {
             commitLine(word)
         } else {
-            // Break long word across multiple lines
             var remaining = word
             while (remaining.isNotEmpty()) {
-                val chunk = remaining.take(charsPerLine)
+                commitLine(remaining.take(charsPerLine))
                 remaining = remaining.drop(charsPerLine)
-                commitLine(chunk)
             }
         }
     }
 
     for (spineItem in spineItems) {
-        // Mark the start page of this spine item (don't force page break)
         spineMap[spineItem.href] = pages.size
-
         val plainText = EPUBParser.htmlToPlainText(spineItem.htmlContent)
         val paragraphs = plainText.split("\n\n")
 
         for (paragraph in paragraphs) {
             val trimmedParagraph = paragraph.trim()
             if (trimmedParagraph.isEmpty()) continue
-
-            // Split paragraph into words, preserving all content
             val words = trimmedParagraph.split(Regex("\\s+")).filter { it.isNotEmpty() }
             var currentLine = ""
 
             for (word in words) {
                 if (currentLine.isEmpty()) {
-                    // Starting a new line
-                    if (word.length > charsPerLine) {
-                        // Word is too long, need to break it
-                        addWordWithWrap(word)
-                        currentLine = ""
-                    } else {
-                        currentLine = word
-                    }
+                    if (word.length > charsPerLine) addWordWithWrap(word) else currentLine = word
                 } else {
                     val testLine = "$currentLine $word"
-
                     if (testLine.length <= charsPerLine) {
-                        // Word fits on current line
                         currentLine = testLine
                     } else {
-                        // Word doesn't fit, commit current line first
                         commitLine(currentLine)
-
-                        // Handle the word that didn't fit
                         if (word.length > charsPerLine) {
                             addWordWithWrap(word)
                             currentLine = ""
@@ -657,20 +610,11 @@ private fun paginateContent(
                     }
                 }
             }
-
-            // Add remaining line from paragraph (don't lose it!)
-            if (currentLine.isNotEmpty()) {
-                commitLine(currentLine)
-            }
-
-            // Add paragraph break (blank line) only if we have room
-            if (currentLineCount < linesPerPage - 1) {
-                commitLine("")
-            }
+            if (currentLine.isNotEmpty()) commitLine(currentLine)
+            if (currentLineCount in 1 until safeLinesPerPage) commitLine("")
         }
     }
 
-    // Add any remaining content as final page
     if (currentPageLines.isNotEmpty()) {
         pages.add(currentPageLines.joinToString("\n"))
     }

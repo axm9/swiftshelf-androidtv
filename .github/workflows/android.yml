@@ -25,8 +25,8 @@ jobs:
     - name: Grant execute permission for gradlew
       run: chmod +x gradlew
 
-    # - name: Run Unit Tests
-    #   run: ./gradlew test
+    - name: Run Unit Tests
+      run: ./gradlew testDebugUnitTest
 
     - name: Build Debug APK
       run: ./gradlew assembleDebug
@@ -64,8 +64,11 @@ jobs:
 
     - name: Rename APK with version
       run: |
-        mv app/build/outputs/apk/release/app-release-unsigned.apk \
-           app/build/outputs/apk/release/swiftshelf-${{ steps.version.outputs.VERSION }}.apk
+        APK_PATH="app/build/outputs/apk/release/app-release-unsigned.apk"
+        if [ -f "app/build/outputs/apk/release/app-release.apk" ]; then
+          APK_PATH="app/build/outputs/apk/release/app-release.apk"
+        fi
+        cp "$APK_PATH" "app/build/outputs/apk/release/swiftshelf-${{ steps.version.outputs.VERSION }}.apk"
 
     - name: Create GitHub Release
       uses: softprops/action-gh-release@v2

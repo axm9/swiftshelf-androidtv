@@ -1,6 +1,7 @@
 package com.swiftshelf
 
 import com.swiftshelf.data.model.LoginRequest
+import com.swiftshelf.data.model.ProgressUpdateRequest
 import com.swiftshelf.data.network.AudiobookshelfApi
 import com.swiftshelf.data.network.RetrofitClient
 import kotlinx.coroutines.test.runTest
@@ -13,8 +14,7 @@ import org.junit.Test
 import java.net.HttpURLConnection
 
 /**
- * Unit tests for authentication using MockWebServer.
- * Tests both HTTP and HTTPS authentication flows.
+ * Unit tests for authentication, URL normalization, and API endpoints using MockWebServer.
  */
 class AuthenticationTest {
 
@@ -25,19 +25,53 @@ class AuthenticationTest {
     fun setup() {
         mockWebServer = MockWebServer()
         mockWebServer.start()
+        RetrofitClient.reset()
     }
 
     @After
     fun tearDown() {
+        RetrofitClient.reset()
         mockWebServer.shutdown()
     }
 
     @Test
+    fun `normalizeHostUrl handles schemes, capitalization, whitespace, and trailing slashes`() {
+        assertEquals("https://abs.example.com", RetrofitClient.normalizeHostUrl("  abs.example.com  "))
+        assertEquals("http://192.168.1.10:13378", RetrofitClient.normalizeHostUrl("Http://192.168.1.10:13378/"))
+        assertEquals("https://example.com/abs", RetrofitClient.normalizeHostUrl("HTTPS://example.com/abs///"))
+        assertEquals("https://example.com/abs/", RetrofitClient.ensureTrailingSlash("https://example.com/abs"))
+        assertEquals("", RetrofitClient.normalizeHostUrl("   "))
+    }
+
+    @Test
+    fun `normalizeHostUrl appends default port 13378 for local connections unless overridden`() {
+        // Local IPs & hostnames default to http://<host>:13378
+        assertEquals("http://192.168.1.50:13378", RetrofitClient.normalizeHostUrl("192.168.1.50"))
+        assertEquals("http://192.168.1.50:13378", RetrofitClient.normalizeHostUrl("http://192.168.1.50"))
+        assertEquals("http://10.0.0.12:13378/abs", RetrofitClient.normalizeHostUrl("10.0.0.12/abs/"))
+        assertEquals("http://172.16.0.5:13378", RetrofitClient.normalizeHostUrl("172.16.0.5"))
+        assertEquals("http://localhost:13378", RetrofitClient.normalizeHostUrl("localhost"))
+        assertEquals("http://homeserver.local:13378", RetrofitClient.normalizeHostUrl("homeserver.local"))
+        assertEquals("http://unraid:13378", RetrofitClient.normalizeHostUrl("unraid"))
+
+        // Explicit ports, explicit HTTPS, and public domains are preserved
+        assertEquals("http://192.168.1.50:8080", RetrofitClient.normalizeHostUrl("192.168.1.50:8080"))
+        assertEquals("https://192.168.1.50", RetrofitClient.normalizeHostUrl("https://192.168.1.50"))
+        assertEquals("https://books.mydomain.com", RetrofitClient.normalizeHostUrl("books.mydomain.com"))
+
+        // Opting out of default local port keeps http:// without :13378
+        assertEquals(
+            "http://192.168.1.50",
+            RetrofitClient.normalizeHostUrl("192.168.1.50", autoDefaultLocalPort = false)
+        )
+    }
+
+    @Test
     fun `login with HTTP endpoint returns token successfully`() = runTest {
-        // Arrange - Mock successful login response
         val mockResponse = MockResponse()
             .setResponseCode(HttpURLConnection.HTTP_OK)
-            .setBody("""
+            .setBody(
+                """
                 {
                     "user": {
                         "id": "user-123",
@@ -46,149 +80,119 @@ class AuthenticationTest {
                     },
                     "userDefaultLibraryId": "lib-456"
                 }
-            """.trimIndent())
+                """.trimIndent()
+            )
         mockWebServer.enqueue(mockResponse)
 
-        // Create API with HTTP base URL
-        val baseUrl = mockWebServer.url("/").toString() // This will be http://localhost:PORT/
+        val baseUrl = mockWebServer.url("/").toString()
         api = RetrofitClient.createUnauthenticatedApi(baseUrl)
 
-        // Act - Perform login
-        val loginRequest = LoginRequest(username = "testuser", password = "testpass")
-        val response = api.login(loginRequest)
+        val response = api.login(LoginRequest(username = "testuser", password = "testpass"))
 
-        // Assert - Verify response
         assertTrue("Login should be successful", response.isSuccessful)
         assertNotNull("Response body should not be null", response.body())
-        assertEquals("Token should match", "test-token-abc123", response.body()?.user?.token)
-        assertEquals("Username should match", "testuser", response.body()?.user?.username)
+        assertEquals("test-token-abc123", response.body()?.user?.token)
+        assertEquals("testuser", response.body()?.user?.username)
 
-        // Verify the request
         val recordedRequest = mockWebServer.takeRequest()
         assertEquals("POST", recordedRequest.method)
         assertEquals("/login", recordedRequest.path)
-        assertTrue("Request body should contain username",
-            recordedRequest.body.readUtf8().contains("testuser"))
+        assertTrue(recordedRequest.body.readUtf8().contains("testuser"))
     }
 
     @Test
     fun `login with invalid credentials returns 401`() = runTest {
-        // Arrange - Mock failed login response
-        val mockResponse = MockResponse()
-            .setResponseCode(HttpURLConnection.HTTP_UNAUTHORIZED)
-            .setBody("""{"error": "Invalid credentials"}""")
-        mockWebServer.enqueue(mockResponse)
+        mockWebServer.enqueue(
+            MockResponse()
+                .setResponseCode(HttpURLConnection.HTTP_UNAUTHORIZED)
+                .setBody("""{"error": "Invalid credentials"}""")
+        )
 
         val baseUrl = mockWebServer.url("/").toString()
         api = RetrofitClient.createUnauthenticatedApi(baseUrl)
 
-        // Act
-        val loginRequest = LoginRequest(username = "wronguser", password = "wrongpass")
-        val response = api.login(loginRequest)
+        val response = api.login(LoginRequest(username = "wronguser", password = "wrongpass"))
 
-        // Assert
         assertFalse("Login should fail", response.isSuccessful)
-        assertEquals("Should return 401", HttpURLConnection.HTTP_UNAUTHORIZED, response.code())
+        assertEquals(HttpURLConnection.HTTP_UNAUTHORIZED, response.code())
     }
 
     @Test
     fun `authenticated request includes Bearer token in header`() = runTest {
-        // Arrange - Mock response for authenticated endpoint
-        val mockResponse = MockResponse()
-            .setResponseCode(HttpURLConnection.HTTP_OK)
-            .setBody("""{"libraries": []}""")
-        mockWebServer.enqueue(mockResponse)
+        mockWebServer.enqueue(
+            MockResponse()
+                .setResponseCode(HttpURLConnection.HTTP_OK)
+                .setBody("""{"libraries": []}""")
+        )
 
         val baseUrl = mockWebServer.url("/").toString()
         val testToken = "test-bearer-token-xyz789"
 
-        // Initialize RetrofitClient with token
         RetrofitClient.initialize(baseUrl, testToken)
         api = RetrofitClient.getApi()
 
-        // Act - Make authenticated request
         val response = api.getLibraries()
 
-        // Assert
         assertTrue("Request should be successful", response.isSuccessful)
-
-        // Verify Authorization header
         val recordedRequest = mockWebServer.takeRequest()
-        val authHeader = recordedRequest.getHeader("Authorization")
-        assertNotNull("Authorization header should be present", authHeader)
-        assertEquals("Bearer token should be in header", "Bearer $testToken", authHeader)
+        assertEquals("Bearer $testToken", recordedRequest.getHeader("Authorization"))
     }
 
     @Test
-    fun `client works with both HTTP and HTTPS schemes`() = runTest {
-        // Test HTTP
-        val httpUrl = "http://localhost:8080/"
-        val httpApi = RetrofitClient.createUnauthenticatedApi(httpUrl)
-        assertNotNull("HTTP client should be created", httpApi)
+    fun `updateProgress sends PATCH to item-specific endpoint and accepts empty 200 body`() = runTest {
+        mockWebServer.enqueue(MockResponse().setResponseCode(HttpURLConnection.HTTP_OK))
 
-        // Test HTTPS
-        val httpsUrl = "https://example.com/"
-        val httpsApi = RetrofitClient.createUnauthenticatedApi(httpsUrl)
-        assertNotNull("HTTPS client should be created", httpsApi)
-    }
-
-    @Test
-    fun `network configuration uses proper timeouts`() = runTest {
-        // Verify that the client is configured with appropriate timeouts
-        // This test verifies the configuration without actually waiting for timeout
         val baseUrl = mockWebServer.url("/").toString()
-        api = RetrofitClient.createUnauthenticatedApi(baseUrl)
+        RetrofitClient.initialize(baseUrl, "token-123")
+        api = RetrofitClient.getApi()
 
-        // The client is configured with 30 second timeouts (lines 69-71 in RetrofitClient.kt)
-        // This test just verifies the API can be created successfully
-        assertNotNull("API should be created with timeout configuration", api)
+        val response = api.updateProgress(
+            libraryItemId = "li_abc123",
+            request = ProgressUpdateRequest(
+                duration = 3600.0,
+                progress = 0.25,
+                currentTime = 900.0,
+                isFinished = false
+            )
+        )
+
+        assertTrue("PATCH progress should succeed with empty 200 OK", response.isSuccessful)
+        val recordedRequest = mockWebServer.takeRequest()
+        assertEquals("PATCH", recordedRequest.method)
+        assertEquals("/api/me/progress/li_abc123", recordedRequest.path)
+    }
+
+    @Test
+    fun `client supports subpath reverse proxy base URLs without trailing slash`() = runTest {
+        val subpathUrl = mockWebServer.url("/audiobookshelf").toString()
+        mockWebServer.enqueue(
+            MockResponse()
+                .setResponseCode(HttpURLConnection.HTTP_OK)
+                .setBody("""{"libraries": []}""")
+        )
+
+        RetrofitClient.initialize(subpathUrl, "token-subpath")
+        val response = RetrofitClient.getApi().getLibraries()
+
+        assertTrue(response.isSuccessful)
+        val recordedRequest = mockWebServer.takeRequest()
+        assertEquals("/audiobookshelf/api/libraries", recordedRequest.path)
     }
 
     @Test
     fun `server returns 500 error handled properly`() = runTest {
-        // Arrange - Mock server error
-        val mockResponse = MockResponse()
-            .setResponseCode(HttpURLConnection.HTTP_INTERNAL_ERROR)
-            .setBody("""{"error": "Internal server error"}""")
-        mockWebServer.enqueue(mockResponse)
+        mockWebServer.enqueue(
+            MockResponse()
+                .setResponseCode(HttpURLConnection.HTTP_INTERNAL_ERROR)
+                .setBody("""{"error": "Internal server error"}""")
+        )
 
         val baseUrl = mockWebServer.url("/").toString()
         api = RetrofitClient.createUnauthenticatedApi(baseUrl)
 
-        // Act
-        val loginRequest = LoginRequest(username = "testuser", password = "testpass")
-        val response = api.login(loginRequest)
+        val response = api.login(LoginRequest(username = "testuser", password = "testpass"))
 
-        // Assert
-        assertFalse("Request should not be successful", response.isSuccessful)
-        assertEquals("Should return 500", HttpURLConnection.HTTP_INTERNAL_ERROR, response.code())
-    }
-
-    @Test
-    fun `malformed JSON response handled gracefully`() = runTest {
-        // Arrange - Mock malformed response
-        val mockResponse = MockResponse()
-            .setResponseCode(HttpURLConnection.HTTP_OK)
-            .setBody("""{"invalid": "json", missing_closing_brace""")
-        mockWebServer.enqueue(mockResponse)
-
-        val baseUrl = mockWebServer.url("/").toString()
-        api = RetrofitClient.createUnauthenticatedApi(baseUrl)
-
-        // Act & Assert
-        try {
-            val loginRequest = LoginRequest(username = "testuser", password = "testpass")
-            val response = api.login(loginRequest)
-
-            // If we get here, check that parsing failed
-            if (response.isSuccessful) {
-                assertNull("Body should be null for malformed JSON", response.body())
-            }
-        } catch (e: Exception) {
-            // Expected - JSON parsing exception
-            assertTrue("Should be a JSON exception",
-                e.message?.contains("json", ignoreCase = true) ?: false ||
-                e.javaClass.simpleName.contains("Json", ignoreCase = true))
-        }
+        assertFalse(response.isSuccessful)
+        assertEquals(HttpURLConnection.HTTP_INTERNAL_ERROR, response.code())
     }
 }

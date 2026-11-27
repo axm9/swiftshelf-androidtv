@@ -4,9 +4,11 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
+    <!-- Minimalist bookshelf + audiobook play icon -->
     <path
         android:fillColor="#FFFFFF"
-        android:pathData="M54,30L54,78M30,54L78,54"
-        android:strokeWidth="4"
-        android:strokeColor="#FFFFFF"/>
+        android:pathData="M28,32h10v44h-10zM42,26h11v50h-11zM57,34l10,-2l7,42l-10,2z" />
+    <path
+        android:fillColor="#FFD54F"
+        android:pathData="M24,78h60v4h-60z" />
 </vector>

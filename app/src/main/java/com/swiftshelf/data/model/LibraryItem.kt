@@ -6,18 +6,45 @@ data class LibraryItem(
     val id: String,
     val media: Media?,
     @SerializedName("userMediaProgress", alternate = ["mediaProgress"])
-    val userMediaProgress: UserMediaProgress?,
-    val libraryFiles: List<LibraryFile>?,
-    val addedAt: Double?,
-    val updatedAt: Double?
+    val userMediaProgress: UserMediaProgress? = null,
+    val libraryFiles: List<LibraryFile>? = null,
+    val addedAt: Double? = null,
+    val updatedAt: Double? = null,
+    val libraryId: String? = null,
+    val mediaType: String? = null,
+    val progressLastUpdate: Long? = null
 ) {
-    /** Get the first ebook file if present */
     val ebookFile: LibraryFile?
         get() = libraryFiles?.firstOrNull { it.fileType == "ebook" }
+            ?: media?.ebookFile?.let { ef ->
+                LibraryFile(
+                    ino = ef.ino,
+                    fileType = "ebook",
+                    metadata = ef.metadata,
+                    addedAt = ef.addedAt,
+                    updatedAt = ef.updatedAt
+                )
+            }
 
-    /** Check if this item has an ebook */
     val hasEbook: Boolean
         get() = ebookFile != null
+
+    val isPodcast: Boolean
+        get() = mediaType.equals("podcast", ignoreCase = true) ||
+            !media?.episodes.isNullOrEmpty()
+
+    val hasAudio: Boolean
+        get() = (media?.duration ?: 0.0) > 0.0 ||
+            !media?.audioFiles.isNullOrEmpty() ||
+            !media?.tracks.isNullOrEmpty() ||
+            !media?.episodes.isNullOrEmpty()
+
+    val isEbookOnly: Boolean
+        get() = hasEbook && !hasAudio
+
+    val isFinished: Boolean
+        get() = userMediaProgress?.isFinished == true ||
+            (userMediaProgress?.progress ?: 0.0) >= 1.0
 }
 
 data class LibraryFile(
@@ -28,6 +55,14 @@ data class LibraryFile(
     val updatedAt: Double?
 )
 
+data class EbookFile(
+    val ino: String?,
+    val ebookFormat: String? = null,
+    val metadata: LibraryFileMetadata? = null,
+    val addedAt: Double? = null,
+    val updatedAt: Double? = null
+)
+
 data class LibraryFileMetadata(
     val filename: String?,
     val ext: String?,
@@ -36,28 +71,49 @@ data class LibraryFileMetadata(
     val size: Long?
 )
 
+data class PodcastEpisode(
+    val id: String,
+    val title: String?,
+    val subtitle: String? = null,
+    val description: String? = null,
+    val pubDate: String? = null,
+    val publishedAt: Long? = null,
+    val season: String? = null,
+    val episode: String? = null,
+    val duration: Double? = null,
+    val audioFile: AudioFile? = null,
+    val chapters: List<Chapter>? = null
+) {
+    val resolvedDuration: Double
+        get() = duration?.takeIf { it > 0.0 } ?: audioFile?.duration ?: 0.0
+}
+
 data class Media(
     val duration: Double?,
     val coverPath: String?,
     val metadata: Metadata?,
     val audioFiles: List<AudioFile>?,
     val chapters: List<Chapter>?,
-    val tracks: List<Track>?
+    val tracks: List<Track>?,
+    val ebookFile: EbookFile? = null,
+    val episodes: List<PodcastEpisode>? = null
 )
 
 data class Metadata(
     val title: String?,
     val subtitle: String?,
     val authors: List<Author>?,
-    val authorName: String?,  // Some API responses use this instead of authors array
+    val authorName: String?,
+    val author: String? = null, // Podcasts often use single "author" string
     val narrators: List<String>?,
     val series: List<SeriesInfo>?,
     val publishedYear: String?,
     val description: String?
 ) {
-    /** Get author name from either the authors array or authorName field */
     fun getAuthorDisplayName(): String? {
-        return authors?.firstOrNull()?.name ?: authorName
+        return authors?.firstOrNull()?.name?.takeIf { it.isNotBlank() }
+            ?: authorName?.takeIf { it.isNotBlank() }
+            ?: author?.takeIf { it.isNotBlank() }
     }
 }
 
@@ -75,7 +131,7 @@ data class SeriesInfo(
 data class AudioFile(
     val index: Int?,
     val ino: String?,
-    @SerializedName("filename")
+    @SerializedName("filename", alternate = ["name"])
     val fileName: String?,
     val duration: Double?,
     val metadata: AudioFileMetadata?
@@ -108,6 +164,7 @@ data class Track(
 data class UserMediaProgress(
     val id: String?,
     val libraryItemId: String?,
+    val episodeId: String? = null,
     val duration: Double?,
     val progress: Double?,
     val currentTime: Double?,

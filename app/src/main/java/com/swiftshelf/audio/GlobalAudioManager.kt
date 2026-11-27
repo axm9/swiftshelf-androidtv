@@ -1,46 +1,102 @@
 package com.swiftshelf.audio
 
 import android.content.Context
-import android.graphics.Bitmap
+import android.content.Intent
+import android.media.audiofx.LoudnessEnhancer
 import android.net.Uri
+import android.os.Build
+import android.provider.Settings
+import android.util.Log
+import androidx.annotation.OptIn
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.TrackSelectionParameters
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.audio.AudioCapabilities
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioSink
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.session.MediaSession
+import com.swiftshelf.data.model.AudioOutputMode
 import com.swiftshelf.data.model.LibraryItem
+import com.swiftshelf.data.model.PodcastEpisode
+import com.swiftshelf.data.network.RetrofitClient
 import com.swiftshelf.data.repository.AudiobookRepository
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
+@OptIn(UnstableApi::class)
 class GlobalAudioManager(
-    private val context: Context,
+    context: Context,
     private val repository: AudiobookRepository,
-    private val hostUrl: String,
-    private val apiToken: String,
-    initialPlaybackSpeed: Float = 1.0f
+    hostUrl: String,
+    initialPlaybackSpeed: Float = 1.0f,
+    initialSkipBackwardSeconds: Int = DEFAULT_SKIP_BACKWARD_SECONDS,
+    initialSkipForwardSeconds: Int = DEFAULT_SKIP_FORWARD_SECONDS,
+    initialAudioOutputMode: AudioOutputMode = AudioOutputMode.AUTO,
+    initialSkipSilenceEnabled: Boolean = false,
+    initialSpeechBoostDb: Int = 0,
+    private val onProgressSynced: (() -> Unit)? = null,
+    private val onBookFinished: ((LibraryItem) -> Unit)? = null
 ) {
 
+    private val appContext = context.applicationContext
+    private val normalizedHostUrl = RetrofitClient.normalizeHostUrl(hostUrl, autoDefaultLocalPort = false)
+
     private var player: ExoPlayer? = null
-    private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
-    private var progressSyncJob: Job? = null
+    private var mediaSession: MediaSession? = null
+    private var loudnessEnhancer: LoudnessEnhancer? = null
+
+    private val scope = CoroutineScope(Dispatchers.Main.immediate + SupervisorJob())
+    private var loadJob: Job? = null
+    private var uiProgressJob: Job? = null
     private var sessionSyncJob: Job? = null
+    private var periodicProgressSyncJob: Job? = null
+    private var sleepTimerJob: Job? = null
+
+    // Configurable audio / soundbar / skip preferences
+    private var skipBackwardSeconds: Int = initialSkipBackwardSeconds.coerceIn(5, 120)
+    private var skipForwardSeconds: Int = initialSkipForwardSeconds.coerceIn(5, 120)
+    private var audioOutputMode: AudioOutputMode = initialAudioOutputMode
+    private var skipSilenceEnabled: Boolean = initialSkipSilenceEnabled
+    private var speechBoostDb: Int = initialSpeechBoostDb.coerceIn(0, 12)
+
+    // Smart rewind on resume after long pause
+    private var lastPausedAtMs: Long = 0L
 
     // Session management (canonical ABS flow)
     private var currentSessionId: String? = null
+    private var isStartingSession = false
     private var lastSessionSyncTime = 0L
-    private var lastProgressSyncTime = 0L
-    private val SESSION_SYNC_INTERVAL_MS = 15000L // 15 seconds (match tvOS)
-    private val PROGRESS_SYNC_INTERVAL_MS = 90000L // 90 seconds
 
-    // Multi-file audiobook support (match tvOS pattern)
-    private var tracks: List<com.swiftshelf.data.model.Track> = emptyList()
-    private var currentTrackStartOffset: Double = 0.0 // Canonical absolute timestamp
-    private var pendingResumeSeconds: Double? = null // Resume position to apply on first play
+    private data class PlayableTrack(
+        val index: Int,
+        val startOffsetSeconds: Double,
+        val durationSeconds: Double,
+        val title: String,
+        val contentUrl: String
+    )
+
+    private var playableTracks: List<PlayableTrack> = emptyList()
+    private var currentTrackStartOffsetSeconds: Double = 0.0
+    private var totalBookDurationMs: Long = 0L
+    private var pendingResumeSeconds: Double? = null
 
     // State flows
     private val _currentItem = MutableStateFlow<LibraryItem?>(null)
     val currentItem: StateFlow<LibraryItem?> = _currentItem.asStateFlow()
+
+    private val _currentEpisode = MutableStateFlow<PodcastEpisode?>(null)
+    val currentEpisode: StateFlow<PodcastEpisode?> = _currentEpisode.asStateFlow()
 
     private val _isPlaying = MutableStateFlow(false)
     val isPlaying: StateFlow<Boolean> = _isPlaying.asStateFlow()
@@ -60,310 +116,746 @@ class GlobalAudioManager(
     private val _currentTrackTitle = MutableStateFlow<String?>(null)
     val currentTrackTitle: StateFlow<String?> = _currentTrackTitle.asStateFlow()
 
-    private val _coverArt = MutableStateFlow<Bitmap?>(null)
-    val coverArt: StateFlow<Bitmap?> = _coverArt.asStateFlow()
-
     private val _loadingStatus = MutableStateFlow<LoadingStatus>(LoadingStatus.Idle)
     val loadingStatus: StateFlow<LoadingStatus> = _loadingStatus.asStateFlow()
 
+    private val _sleepTimerState = MutableStateFlow<SleepTimerState>(SleepTimerState.Off)
+    val sleepTimerState: StateFlow<SleepTimerState> = _sleepTimerState.asStateFlow()
+
     init {
         initializePlayer()
-        // Apply initial playback speed
-        player?.setPlaybackSpeed(initialPlaybackSpeed)
+    }
+
+    private fun buildRenderersFactory(): DefaultRenderersFactory {
+        val mode = audioOutputMode
+        return object : DefaultRenderersFactory(appContext) {
+            @Suppress("DEPRECATION")
+            override fun buildAudioSink(
+                context: Context,
+                enableFloatOutput: Boolean,
+                enableAudioTrackPlaybackParams: Boolean
+            ): AudioSink {
+                val builder = if (mode == AudioOutputMode.FORCE_PCM) {
+                    // Omit context so AudioCapabilitiesReceiver does not expose HDMI passthrough formats;
+                    // strictly forces 2-channel PCM output to prevent soundbar HDMI handshake pops.
+                    DefaultAudioSink.Builder()
+                        .setAudioCapabilities(AudioCapabilities.DEFAULT_AUDIO_CAPABILITIES)
+                } else {
+                    DefaultAudioSink.Builder(context)
+                }
+                return builder
+                    .setEnableFloatOutput(false)
+                    .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
+                    .build()
+            }
+        }
     }
 
     private fun initializePlayer() {
-        player = ExoPlayer.Builder(context).build().apply {
-            addListener(object : Player.Listener {
-                override fun onPlaybackStateChanged(state: Int) {
-                    when (state) {
-                        Player.STATE_READY -> {
-                            _duration.value = duration
-                            _loadingStatus.value = LoadingStatus.Ready
+        val dataSourceFactory = OkHttpDataSource.Factory(RetrofitClient.getOkHttpClient())
+        val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory)
+
+        val audioAttributes = AudioAttributes.Builder()
+            .setUsage(C.USAGE_MEDIA)
+            .setContentType(C.AUDIO_CONTENT_TYPE_SPEECH)
+            .build()
+
+        val exoPlayer = ExoPlayer.Builder(appContext, buildRenderersFactory())
+            .setMediaSourceFactory(mediaSourceFactory)
+            .setAudioAttributes(audioAttributes, /* handleAudioFocus = */ true)
+            .setWakeMode(C.WAKE_MODE_NETWORK)
+            .setSeekBackIncrementMs(skipBackwardSeconds * 1000L)
+            .setSeekForwardIncrementMs(skipForwardSeconds * 1000L)
+            .build()
+
+        applyAudioPipelinePreferences(exoPlayer)
+        exoPlayer.setPlaybackSpeed(_playbackSpeed.value)
+
+        exoPlayer.addListener(object : Player.Listener {
+            override fun onPlaybackStateChanged(state: Int) {
+                when (state) {
+                    Player.STATE_READY -> {
+                        if (totalBookDurationMs <= 0L) {
+                            val playerDur = exoPlayer.duration
+                            if (playerDur != C.TIME_UNSET && playerDur > 0L) {
+                                totalBookDurationMs = playerDur
+                                _duration.value = playerDur
+                            }
                         }
-                        Player.STATE_BUFFERING -> {
-                            _loadingStatus.value = LoadingStatus.Buffering
-                        }
-                        Player.STATE_ENDED -> {
-                            handleTrackEnded()
-                        }
+                        attachLoudnessEnhancer(exoPlayer.audioSessionId)
+                        _loadingStatus.value = LoadingStatus.Ready
+                    }
+
+                    Player.STATE_BUFFERING -> {
+                        _loadingStatus.value = LoadingStatus.Buffering
+                    }
+
+                    Player.STATE_ENDED -> {
+                        handlePlaybackEnded()
                     }
                 }
+            }
 
-                override fun onIsPlayingChanged(isPlayingNow: Boolean) {
-                    val wasPlaying = _isPlaying.value
-                    _isPlaying.value = isPlayingNow
+            override fun onAudioSessionIdChanged(audioSessionId: Int) {
+                attachLoudnessEnhancer(audioSessionId)
+            }
 
-                    if (isPlayingNow && !wasPlaying) {
-                        // Reset sync times to prevent inflated delta on resume
-                        lastSessionSyncTime = System.currentTimeMillis()
-                        lastProgressSyncTime = System.currentTimeMillis()
-                        startProgressTracking()
+            override fun onPlayerError(error: PlaybackException) {
+                Log.e(TAG, "ExoPlayer error: ${error.errorCodeName}", error)
+                _loadingStatus.value = LoadingStatus.Error(
+                    error.localizedMessage ?: "Playback error (${error.errorCodeName})"
+                )
+            }
 
-                        // Start session if needed
-                        if (currentSessionId == null) {
-                            startPlaybackSession()
-                        }
-                    } else if (!isPlayingNow && wasPlaying) {
-                        stopProgressTracking()
-                        // Close session on pause
+            override fun onIsPlayingChanged(isPlayingNow: Boolean) {
+                val wasPlaying = _isPlaying.value
+                _isPlaying.value = isPlayingNow
+
+                if (isPlayingNow && !wasPlaying) {
+                    lastSessionSyncTime = System.currentTimeMillis()
+                    lastPausedAtMs = 0L
+                    startBackgroundPlaybackService()
+                    startProgressTracking()
+                    if (currentSessionId == null && !isStartingSession) {
+                        startPlaybackSessionOnly()
+                    }
+                } else if (!isPlayingNow && wasPlaying) {
+                    lastPausedAtMs = System.currentTimeMillis()
+                    stopProgressTracking()
+                    val snapshot = captureSyncSnapshot()
+                    if (snapshot != null) {
+                        currentSessionId = null
                         scope.launch {
-                            closeCurrentSession()
+                            closeAndSyncSnapshot(snapshot, isFinished = false)
                         }
                     }
                 }
+            }
 
-                override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
-                    updateCurrentTrackInfo()
-                }
-            })
+            override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                updateCurrentTrackInfo()
+            }
+        })
+
+        player = exoPlayer
+        val session = MediaSession.Builder(appContext, exoPlayer)
+            .setId("swiftshelf_${System.nanoTime()}")
+            .build()
+        mediaSession = session
+        PlaybackSessionBridge.activeSession = session
+    }
+
+    private fun startBackgroundPlaybackService() {
+        try {
+            appContext.startService(Intent(appContext, PlaybackService::class.java))
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not start PlaybackService: ${e.message}")
         }
     }
 
-    fun loadItem(item: LibraryItem, autoPlay: Boolean = true, startTimeSeconds: Double? = null) {
-        scope.launch {
+    private fun applyAudioPipelinePreferences(exoPlayer: ExoPlayer) {
+        val isPassthrough = audioOutputMode == AudioOutputMode.PASSTHROUGH
+        val offloadPrefs = if (isPassthrough) {
+            TrackSelectionParameters.AudioOffloadPreferences.Builder()
+                .setAudioOffloadMode(TrackSelectionParameters.AudioOffloadPreferences.AUDIO_OFFLOAD_MODE_ENABLED)
+                .setIsGaplessSupportRequired(false)
+                .setIsSpeedChangeSupportRequired(false)
+                .build()
+        } else {
+            TrackSelectionParameters.AudioOffloadPreferences.Builder()
+                .setAudioOffloadMode(TrackSelectionParameters.AudioOffloadPreferences.AUDIO_OFFLOAD_MODE_DISABLED)
+                .build()
+        }
+
+        exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+            .buildUpon()
+            .setAudioOffloadPreferences(offloadPrefs)
+            .build()
+
+        // Software DSP (silence skip & loudness enhancer) cannot run on raw HDMI passthrough bitstreams
+        exoPlayer.skipSilenceEnabled = skipSilenceEnabled && !isPassthrough
+        attachLoudnessEnhancer(exoPlayer.audioSessionId)
+    }
+
+    private fun attachLoudnessEnhancer(audioSessionId: Int) {
+        releaseLoudnessEnhancer()
+        val isPassthrough = audioOutputMode == AudioOutputMode.PASSTHROUGH
+        if (isPassthrough || speechBoostDb <= 0 || audioSessionId == C.AUDIO_SESSION_ID_UNSET || audioSessionId <= 0) {
+            return
+        }
+        try {
+            loudnessEnhancer = LoudnessEnhancer(audioSessionId).apply {
+                setTargetGain(speechBoostDb * 100) // 1 dB = 100 millibels
+                enabled = true
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "LoudnessEnhancer unavailable for session $audioSessionId: ${e.message}")
+            loudnessEnhancer = null
+        }
+    }
+
+    private fun releaseLoudnessEnhancer() {
+        try {
+            loudnessEnhancer?.release()
+        } catch (_: Exception) {
+        } finally {
+            loudnessEnhancer = null
+        }
+    }
+
+    fun setAudioOutputMode(mode: AudioOutputMode) {
+        if (audioOutputMode == mode) return
+        audioOutputMode = mode
+
+        // Rebuild ExoPlayer with the new AudioSink & resume seamlessly at current timestamp
+        val activeItem = _currentItem.value
+        val activeEpisode = _currentEpisode.value
+        val wasPlaying = _isPlaying.value
+        val currentSec = computeAbsoluteTimeMs() / 1000.0
+        val currentTracks = playableTracks
+
+        stopProgressTracking()
+        releaseLoudnessEnhancer()
+        PlaybackSessionBridge.activeSession = null
+        mediaSession?.release()
+        mediaSession = null
+        player?.release()
+        player = null
+
+        initializePlayer()
+
+        if (activeItem != null && currentTracks.isNotEmpty()) {
+            playableTracks = currentTracks
+            val mediaItems = buildMediaItems(activeItem, activeEpisode, currentTracks)
+            player?.setMediaItems(mediaItems)
+            player?.prepare()
+            seekToAbsoluteTime(currentSec)
+            if (wasPlaying) {
+                player?.play()
+            }
+        }
+    }
+
+    fun setSkipSilenceEnabled(enabled: Boolean) {
+        skipSilenceEnabled = enabled
+        player?.let { applyAudioPipelinePreferences(it) }
+    }
+
+    fun setSpeechBoostDb(db: Int) {
+        speechBoostDb = db.coerceIn(0, 12)
+        player?.let { attachLoudnessEnhancer(it.audioSessionId) }
+    }
+
+    fun updateSkipIntervals(backwardSeconds: Int, forwardSeconds: Int) {
+        skipBackwardSeconds = backwardSeconds.coerceIn(5, 120)
+        skipForwardSeconds = forwardSeconds.coerceIn(5, 120)
+    }
+
+    fun setSleepTimerMinutes(minutes: Int) {
+        cancelSleepTimer()
+        if (minutes <= 0) return
+
+        val totalSeconds = minutes * 60L
+        _sleepTimerState.value = SleepTimerState.Countdown(totalSeconds)
+        sleepTimerJob = scope.launch {
+            var remaining = totalSeconds
+            while (isActive && remaining > SLEEP_FADE_SECONDS) {
+                _sleepTimerState.value = SleepTimerState.Countdown(remaining)
+                delay(1000L)
+                remaining--
+            }
+            if (isActive) {
+                fadeOutAndPause(remaining.coerceAtLeast(1L))
+            }
+        }
+    }
+
+    fun setSleepTimerEndOfChapter() {
+        cancelSleepTimer()
+        _sleepTimerState.value = SleepTimerState.EndOfChapter
+
+        sleepTimerJob = scope.launch {
+            val startPosMs = computeAbsoluteTimeMs()
+            val targetEndMs = resolveCurrentChapterEndMs(startPosMs)
+            if (targetEndMs == null) {
+                _sleepTimerState.value = SleepTimerState.Off
+                return@launch
+            }
+
+            while (isActive) {
+                val currentMs = computeAbsoluteTimeMs()
+                val speed = _playbackSpeed.value.coerceAtLeast(0.5f)
+                val realRemainingMs = ((targetEndMs - currentMs) / speed).toLong()
+                if (realRemainingMs <= SLEEP_FADE_SECONDS * 1000L) {
+                    val fadeSec = (realRemainingMs / 1000L).coerceIn(1L, SLEEP_FADE_SECONDS)
+                    fadeOutAndPause(fadeSec)
+                    break
+                }
+                delay(500L)
+            }
+        }
+    }
+
+    fun cancelSleepTimer() {
+        sleepTimerJob?.cancel()
+        sleepTimerJob = null
+        player?.volume = 1.0f
+        _sleepTimerState.value = SleepTimerState.Off
+    }
+
+    private suspend fun fadeOutAndPause(fadeSeconds: Long) {
+        val steps = (fadeSeconds * 4).toInt().coerceAtLeast(4)
+        val stepDelayMs = (fadeSeconds * 1000L) / steps
+        for (step in steps downTo 1) {
+            if (!isPlaying.value) break
+            val countdownSec = ((step * stepDelayMs) / 1000L).coerceAtLeast(1L)
+            if (_sleepTimerState.value is SleepTimerState.Countdown) {
+                _sleepTimerState.value = SleepTimerState.Countdown(countdownSec)
+            }
+            player?.volume = (step.toFloat() / steps.toFloat()).coerceIn(0.05f, 1.0f)
+            delay(stepDelayMs)
+        }
+        player?.pause()
+        player?.volume = 1.0f
+        _sleepTimerState.value = SleepTimerState.Off
+    }
+
+    private fun resolveCurrentChapterEndMs(currentMs: Long): Long? {
+        val chapters = (_currentEpisode.value?.chapters ?: _currentItem.value?.media?.chapters)
+            ?.filter { it.start != null && it.end != null }
+            ?.sortedBy { it.start!! }
+        if (!chapters.isNullOrEmpty()) {
+            val currentSec = currentMs / 1000.0
+            val active = chapters.firstOrNull { currentSec >= (it.start ?: 0.0) && currentSec < (it.end ?: 0.0) }
+                ?: chapters.firstOrNull { (it.end ?: 0.0) > currentSec }
+            active?.end?.let { return (it * 1000.0).toLong() }
+        }
+        return totalBookDurationMs.takeIf { it > currentMs }
+    }
+
+    fun loadItem(
+        item: LibraryItem,
+        episode: PodcastEpisode? = null,
+        autoPlay: Boolean = true,
+        startTimeSeconds: Double? = null,
+        playbackSpeedOverride: Float? = null
+    ) {
+        loadJob?.cancel()
+        loadJob = scope.launch {
             try {
                 _loadingStatus.value = LoadingStatus.Loading
+                stopAndCloseSession()
 
-                // Stop current playback and close session
-                stop()
+                playbackSpeedOverride?.let { speed ->
+                    setPlaybackSpeed(speed)
+                }
 
-                // Load full item details with tracks
                 val detailsResult = repository.getItemDetails(item.id)
-                if (detailsResult.isFailure) {
-                    _loadingStatus.value = LoadingStatus.Error("Failed to load item details")
+                val fullItem = detailsResult.getOrNull() ?: item
+                val effectiveEpisode = episode?.let { ep ->
+                    fullItem.media?.episodes?.firstOrNull { it.id == ep.id } ?: ep
+                }
+
+                val deviceId = getDeviceId()
+                val session = repository.startPlaybackSession(
+                    itemId = fullItem.id,
+                    deviceId = deviceId,
+                    model = Build.MODEL,
+                    deviceName = Build.DEVICE,
+                    episodeId = effectiveEpisode?.id
+                ).getOrNull()
+
+                if (session != null) {
+                    currentSessionId = session.id
+                    lastSessionSyncTime = System.currentTimeMillis()
+                }
+
+                val effectiveItem = if (
+                    fullItem.media?.chapters.isNullOrEmpty() && !session?.chapters.isNullOrEmpty()
+                ) {
+                    fullItem.copy(media = fullItem.media?.copy(chapters = session?.chapters))
+                } else {
+                    fullItem
+                }
+
+                val builtTracks = buildPlayableTracks(effectiveItem, effectiveEpisode, session?.audioTracks)
+                if (builtTracks.isEmpty()) {
+                    currentSessionId = null
+                    _loadingStatus.value = LoadingStatus.Error("No playable audio tracks found")
                     return@launch
                 }
 
-                val fullItem = detailsResult.getOrNull() ?: return@launch
-                _currentItem.value = fullItem
+                playableTracks = builtTracks
+                _currentItem.value = effectiveItem
+                _currentEpisode.value = effectiveEpisode
 
-                // Store tracks for multi-file audiobook support
-                tracks = fullItem.media?.tracks?.sortedBy { it.index ?: 0 } ?: emptyList()
+                val totalSeconds = session?.duration?.takeIf { it > 0.0 }
+                    ?: effectiveEpisode?.resolvedDuration?.takeIf { it > 0.0 }
+                    ?: effectiveItem.media?.duration?.takeIf { it > 0.0 }
+                    ?: builtTracks.sumOf { it.durationSeconds }
+                totalBookDurationMs = (totalSeconds * 1000.0).toLong().coerceAtLeast(0L)
+                _duration.value = totalBookDurationMs
 
-                // Build media items from tracks
-                val mediaItems = buildMediaItems(fullItem)
-                if (mediaItems.isEmpty()) {
-                    _loadingStatus.value = LoadingStatus.Error("No playable tracks found")
-                    return@launch
-                }
-
-                // Set media items
+                val mediaItems = buildMediaItems(effectiveItem, effectiveEpisode, builtTracks)
                 player?.setMediaItems(mediaItems)
                 player?.prepare()
 
-                // Determine resume position
-                if (startTimeSeconds != null) {
-                    // Explicit start time provided (e.g., from chapter selection)
-                    pendingResumeSeconds = startTimeSeconds
-                } else {
-                    // Load progress and set pending resume position (like tvOS)
-                    val progressResult = repository.getProgress(fullItem.id)
-                    val savedProgress = progressResult.getOrNull()
-                    val savedCurrentTime = savedProgress?.currentTime ?: 0.0
-
-                    if (savedCurrentTime > 5.0) {
-                        // Set pending resume position (will be applied on play())
-                        pendingResumeSeconds = (savedCurrentTime - 5.0).coerceAtLeast(0.0)
-                    } else {
-                        pendingResumeSeconds = null
+                val resumeSec = when {
+                    startTimeSeconds != null -> startTimeSeconds.coerceAtLeast(0.0)
+                    else -> {
+                        val progress = repository.getProgress(effectiveItem.id, effectiveEpisode?.id).getOrNull()
+                            ?: if (effectiveEpisode == null) effectiveItem.userMediaProgress else null
+                        val savedTime = session?.currentTime?.takeIf { it > 0.0 }
+                            ?: progress?.currentTime
+                            ?: 0.0
+                        val finished = progress?.isFinished == true
+                        if (!finished && savedTime > 5.0) {
+                            (savedTime - 5.0).coerceAtLeast(0.0)
+                        } else {
+                            0.0
+                        }
                     }
                 }
 
+                pendingResumeSeconds = resumeSec.takeIf { it > 0.0 }
+                _currentTime.value = (resumeSec * 1000.0).toLong()
                 updateCurrentTrackInfo()
                 _loadingStatus.value = LoadingStatus.Ready
 
-                // Auto-play if requested (like tvOS)
                 if (autoPlay) {
                     play()
                 }
-
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                _loadingStatus.value = LoadingStatus.Error(e.message ?: "Unknown error")
+                Log.e(TAG, "Failed to load item", e)
+                _loadingStatus.value = LoadingStatus.Error(e.message ?: "Failed to load audio")
             }
         }
     }
 
-    private fun buildMediaItems(item: LibraryItem): List<MediaItem> {
-        val tracks = item.media?.tracks
-        return if (!tracks.isNullOrEmpty()) {
-            // Use tracks with contentUrl
-            tracks.mapNotNull { track ->
-                track.contentUrl?.let { url ->
-                    val fullUrl = "$hostUrl$url?token=$apiToken"
-                    MediaItem.Builder()
-                        .setUri(Uri.parse(fullUrl))
-                        .setMediaMetadata(
-                            androidx.media3.common.MediaMetadata.Builder()
-                                .setTitle(track.title ?: "Track ${track.index ?: 0}")
-                                .build()
-                        )
-                        .build()
+    private fun buildPlayableTracks(
+        item: LibraryItem,
+        episode: PodcastEpisode?,
+        sessionTracks: List<com.swiftshelf.data.model.PlaybackTrack>?
+    ): List<PlayableTrack> {
+        if (!sessionTracks.isNullOrEmpty()) {
+            var runningOffset = 0.0
+            return sessionTracks
+                .sortedBy { it.index ?: Int.MAX_VALUE }
+                .mapIndexed { idx, track ->
+                    val offset = track.startOffset ?: runningOffset
+                    val dur = track.duration ?: 0.0
+                    runningOffset = offset + dur
+                    PlayableTrack(
+                        index = track.index ?: idx,
+                        startOffsetSeconds = offset,
+                        durationSeconds = dur,
+                        title = track.title ?: episode?.title ?: "Track ${idx + 1}",
+                        contentUrl = resolveTrackUrl(track.contentUrl)
+                    )
                 }
-            }
+        }
+
+        // Podcast episode direct audioFile fallback
+        val epFile = episode?.audioFile
+        if (epFile?.ino != null) {
+            return listOf(
+                PlayableTrack(
+                    index = 0,
+                    startOffsetSeconds = 0.0,
+                    durationSeconds = episode.resolvedDuration,
+                    title = episode.title ?: epFile.fileName ?: "Episode",
+                    contentUrl = "$normalizedHostUrl/api/items/${item.id}/file/${epFile.ino}"
+                )
+            )
+        }
+
+        val itemTracks = item.media?.tracks
+        if (!itemTracks.isNullOrEmpty()) {
+            var runningOffset = 0.0
+            return itemTracks
+                .sortedBy { it.index ?: Int.MAX_VALUE }
+                .mapIndexedNotNull { idx, track ->
+                    val rawUrl = track.contentUrl ?: return@mapIndexedNotNull null
+                    val offset = track.startOffset ?: runningOffset
+                    val dur = track.duration ?: 0.0
+                    runningOffset = offset + dur
+                    PlayableTrack(
+                        index = track.index ?: idx,
+                        startOffsetSeconds = offset,
+                        durationSeconds = dur,
+                        title = track.title ?: "Track ${idx + 1}",
+                        contentUrl = resolveTrackUrl(rawUrl)
+                    )
+                }
+        }
+
+        val audioFiles = item.media?.audioFiles
+        if (!audioFiles.isNullOrEmpty()) {
+            var runningOffset = 0.0
+            return audioFiles
+                .sortedBy { it.index ?: Int.MAX_VALUE }
+                .mapIndexedNotNull { idx, audioFile ->
+                    val ino = audioFile.ino ?: return@mapIndexedNotNull null
+                    val offset = runningOffset
+                    val dur = audioFile.duration ?: 0.0
+                    runningOffset += dur
+                    PlayableTrack(
+                        index = audioFile.index ?: idx,
+                        startOffsetSeconds = offset,
+                        durationSeconds = dur,
+                        title = audioFile.fileName ?: audioFile.metadata?.filename ?: "Track ${idx + 1}",
+                        contentUrl = "$normalizedHostUrl/api/items/${item.id}/file/$ino"
+                    )
+                }
+        }
+
+        return emptyList()
+    }
+
+    private fun resolveTrackUrl(contentUrl: String): String {
+        return if (
+            contentUrl.startsWith("http://", ignoreCase = true) ||
+            contentUrl.startsWith("https://", ignoreCase = true)
+        ) {
+            contentUrl
         } else {
-            // Fallback to audio files
-            val audioFiles = item.media?.audioFiles
-            audioFiles?.mapNotNull { audioFile ->
-                audioFile.ino?.let { ino ->
-                    val url = "$hostUrl/api/items/${item.id}/file/$ino?token=$apiToken"
-                    MediaItem.Builder()
-                        .setUri(Uri.parse(url))
-                        .setMediaMetadata(
-                            androidx.media3.common.MediaMetadata.Builder()
-                                .setTitle(audioFile.fileName ?: "Unknown")
-                                .build()
-                        )
+            "$normalizedHostUrl/${contentUrl.trimStart('/')}"
+        }
+    }
+
+    private fun buildMediaItems(
+        item: LibraryItem,
+        episode: PodcastEpisode?,
+        tracks: List<PlayableTrack>
+    ): List<MediaItem> {
+        val primaryTitle = episode?.title ?: item.media?.metadata?.title
+        val artist = if (episode != null) {
+            item.media?.metadata?.title ?: item.media?.metadata?.getAuthorDisplayName()
+        } else {
+            item.media?.metadata?.getAuthorDisplayName()
+        }
+        val album = item.media?.metadata?.series?.firstOrNull()?.name ?: item.media?.metadata?.title
+        val artworkUri = item.media?.coverPath?.let {
+            Uri.parse("$normalizedHostUrl/api/items/${item.id}/cover")
+        }
+
+        return tracks.map { track ->
+            MediaItem.Builder()
+                .setUri(Uri.parse(track.contentUrl))
+                .setMediaMetadata(
+                    MediaMetadata.Builder()
+                        .setTitle(primaryTitle ?: track.title)
+                        .setDisplayTitle(track.title)
+                        .setArtist(artist)
+                        .setAlbumTitle(album)
+                        .setArtworkUri(artworkUri)
                         .build()
-                }
-            } ?: emptyList()
+                )
+                .build()
         }
     }
 
     private fun updateCurrentTrackInfo() {
-        player?.let { p ->
-            val index = p.currentMediaItemIndex
-            _currentTrackIndex.value = index
-            _currentTrackTitle.value = p.currentMediaItem?.mediaMetadata?.title?.toString()
+        val p = player ?: return
+        val index = p.currentMediaItemIndex
+        _currentTrackIndex.value = index
+        if (index in playableTracks.indices) {
+            val track = playableTracks[index]
+            currentTrackStartOffsetSeconds = track.startOffsetSeconds
+            _currentTrackTitle.value = track.title
+        } else {
+            currentTrackStartOffsetSeconds = 0.0
+            _currentTrackTitle.value = p.currentMediaItem?.mediaMetadata?.displayTitle?.toString()
+        }
+    }
 
-            // Update startOffset for multi-file audiobooks (critical for tvOS compatibility)
-            if (tracks.isNotEmpty() && index >= 0 && index < tracks.size) {
-                currentTrackStartOffset = tracks[index].startOffset ?: 0.0
-                android.util.Log.d("GlobalAudioManager", "Track changed to index $index, startOffset: ${currentTrackStartOffset}s")
-            } else {
-                currentTrackStartOffset = 0.0
-            }
+    private fun computeAbsoluteTimeMs(): Long {
+        val p = player ?: return _currentTime.value
+        val trackPositionMs = p.currentPosition.coerceAtLeast(0L)
+        return if (playableTracks.isNotEmpty()) {
+            ((currentTrackStartOffsetSeconds * 1000.0) + trackPositionMs).toLong()
+        } else {
+            trackPositionMs
         }
     }
 
     fun play() {
-        // Apply pending resume position on first play (like tvOS)
-        pendingResumeSeconds?.let { resumeSeconds ->
-            seekToAbsoluteTime(resumeSeconds)
-            pendingResumeSeconds = null // Clear so it doesn't repeat
+        if (pendingResumeSeconds != null) {
+            seekToAbsoluteTime(pendingResumeSeconds!!)
+            pendingResumeSeconds = null
+        } else if (lastPausedAtMs > 0L) {
+            val pausedDuration = System.currentTimeMillis() - lastPausedAtMs
+            if (pausedDuration >= SMART_REWIND_THRESHOLD_MS) {
+                val targetMs = (computeAbsoluteTimeMs() - SMART_REWIND_MS).coerceAtLeast(0L)
+                seekTo(targetMs)
+            }
+            lastPausedAtMs = 0L
         }
-
-        // Apply current playback speed setting
+        player?.volume = 1.0f
         player?.setPlaybackSpeed(_playbackSpeed.value)
         player?.play()
     }
 
     fun pause() {
         player?.pause()
-        syncProgressNow()
     }
 
     fun stop() {
-        player?.stop()
-        _currentItem.value = null
-        _isPlaying.value = false
+        scope.launch {
+            stopAndCloseSession()
+        }
+    }
+
+    private suspend fun stopAndCloseSession() {
+        cancelSleepTimer()
+        val snapshot = captureSyncSnapshot()
+        currentSessionId = null
+        lastPausedAtMs = 0L
         stopProgressTracking()
+        player?.stop()
+        player?.clearMediaItems()
+        playableTracks = emptyList()
+        currentTrackStartOffsetSeconds = 0.0
+        totalBookDurationMs = 0L
+        pendingResumeSeconds = null
+        _currentItem.value = null
+        _currentEpisode.value = null
+        _isPlaying.value = false
+        _currentTime.value = 0L
+        _duration.value = 0L
+        _currentTrackIndex.value = 0
+        _currentTrackTitle.value = null
+
+        if (snapshot != null) {
+            closeAndSyncSnapshot(snapshot, isFinished = false)
+        }
     }
 
     fun seekTo(positionMs: Long) {
-        player?.seekTo(positionMs)
+        val clampedMs = if (totalBookDurationMs > 0L) {
+            positionMs.coerceIn(0L, totalBookDurationMs)
+        } else {
+            positionMs.coerceAtLeast(0L)
+        }
+        seekToAbsoluteTime(clampedMs / 1000.0)
+        _currentTime.value = clampedMs
     }
 
-    /**
-     * Seek to an absolute time position in seconds for multi-file audiobooks.
-     * This matches the tvOS implementation for proper chapter/track seeking.
-     */
     private fun seekToAbsoluteTime(absoluteSeconds: Double) {
         val p = player ?: return
+        val clampedSeconds = absoluteSeconds.coerceAtLeast(0.0)
 
-        if (tracks.isEmpty()) {
-            // Single file audiobook - direct seek
-            p.seekTo((absoluteSeconds * 1000).toLong())
+        if (playableTracks.size <= 1) {
+            p.seekTo((clampedSeconds * 1000.0).toLong())
             return
         }
 
-        // Multi-file audiobook - find which track contains this absolute time
-        var targetTrackIndex = 0
-        var timeWithinTrack = absoluteSeconds
+        var targetTrackIndex = playableTracks.lastIndex
+        var timeWithinTrackSeconds = 0.0
 
-        for ((index, track) in tracks.withIndex()) {
-            val trackStart = track.startOffset ?: 0.0
-            val trackDuration = track.duration ?: 0.0
-            val trackEnd = trackStart + trackDuration
-
-            if (absoluteSeconds >= trackStart && absoluteSeconds < trackEnd) {
+        for ((index, track) in playableTracks.withIndex()) {
+            val trackStart = track.startOffsetSeconds
+            val trackEnd = trackStart + track.durationSeconds
+            if (clampedSeconds < trackEnd || index == playableTracks.lastIndex) {
                 targetTrackIndex = index
-                timeWithinTrack = absoluteSeconds - trackStart
+                timeWithinTrackSeconds = (clampedSeconds - trackStart).coerceAtLeast(0.0)
                 break
             }
         }
 
-        // Seek to the target track and position
+        currentTrackStartOffsetSeconds = playableTracks[targetTrackIndex].startOffsetSeconds
+        val targetPositionMs = (timeWithinTrackSeconds * 1000.0).toLong()
         if (targetTrackIndex != p.currentMediaItemIndex) {
-            android.util.Log.d("GlobalAudioManager", "Seeking to track $targetTrackIndex at ${timeWithinTrack}s (absolute: ${absoluteSeconds}s)")
-            p.seekTo(targetTrackIndex, (timeWithinTrack * 1000).toLong())
+            p.seekTo(targetTrackIndex, targetPositionMs)
         } else {
-            p.seekTo((timeWithinTrack * 1000).toLong())
+            p.seekTo(targetPositionMs)
         }
-
         updateCurrentTrackInfo()
     }
 
-    fun skipForward(seconds: Int = 15) {
-        player?.let {
-            val newPosition = (it.currentPosition + seconds * 1000).coerceAtMost(it.duration)
-            it.seekTo(newPosition)
-        }
+    fun skipForward(seconds: Int = skipForwardSeconds) {
+        seekTo(computeAbsoluteTimeMs() + seconds * 1000L)
     }
 
-    fun skipBackward(seconds: Int = 15) {
-        player?.let {
-            val newPosition = (it.currentPosition - seconds * 1000).coerceAtLeast(0)
-            it.seekTo(newPosition)
-        }
+    fun skipBackward(seconds: Int = skipBackwardSeconds) {
+        seekTo((computeAbsoluteTimeMs() - seconds * 1000L).coerceAtLeast(0L))
     }
 
     fun nextTrack() {
-        player?.seekToNext()
-    }
+        val chapters = (_currentEpisode.value?.chapters ?: _currentItem.value?.media?.chapters)
+            ?.filter { it.start != null }
+            ?.sortedBy { it.start!! }
 
-    fun previousTrack() {
-        player?.seekToPrevious()
-    }
-
-    fun setPlaybackSpeed(speed: Float) {
-        _playbackSpeed.value = speed
-        player?.setPlaybackSpeed(speed)
-    }
-
-    private fun startProgressTracking() {
-        progressSyncJob?.cancel()
-        sessionSyncJob?.cancel()
-
-        // Main loop: Update UI state with proper absolute time calculation
-        progressSyncJob = scope.launch {
-            while (isActive) {
-                player?.let { p ->
-                    // For multi-file audiobooks, calculate absolute time using startOffset
-                    val trackPositionMs = p.currentPosition
-                    val absoluteTimeMs = if (tracks.isNotEmpty()) {
-                        // Add the current track's startOffset to get absolute position
-                        ((currentTrackStartOffset * 1000) + trackPositionMs).toLong()
-                    } else {
-                        // Single file - use position directly
-                        trackPositionMs
-                    }
-
-                    _currentTime.value = absoluteTimeMs
-
-                    // Duration should be total duration from item metadata for multi-file
-                    val totalDuration = _currentItem.value?.media?.duration
-                    _duration.value = if (totalDuration != null && totalDuration > 0) {
-                        (totalDuration * 1000).toLong()
-                    } else {
-                        p.duration
-                    }
-                }
-                delay(100)
+        if (!chapters.isNullOrEmpty()) {
+            val currentSec = computeAbsoluteTimeMs() / 1000.0
+            val nextChapter = chapters.firstOrNull { (it.start ?: 0.0) > currentSec + 0.5 }
+            if (nextChapter?.start != null) {
+                seekTo((nextChapter.start * 1000.0).toLong())
+                return
             }
         }
 
-        // Session sync timer: 15 seconds (match tvOS)
+        player?.let { if (it.hasNextMediaItem()) it.seekToNextMediaItem() }
+    }
+
+    fun previousTrack() {
+        val chapters = (_currentEpisode.value?.chapters ?: _currentItem.value?.media?.chapters)
+            ?.filter { it.start != null }
+            ?.sortedBy { it.start!! }
+
+        if (!chapters.isNullOrEmpty()) {
+            val currentSec = computeAbsoluteTimeMs() / 1000.0
+            val currentChapterIndex = chapters.indexOfLast { (it.start ?: 0.0) <= currentSec + 0.5 }
+            if (currentChapterIndex >= 0) {
+                val currentStart = chapters[currentChapterIndex].start ?: 0.0
+                val targetChapter = if (currentSec - currentStart > 3.0 || currentChapterIndex == 0) {
+                    chapters[currentChapterIndex]
+                } else {
+                    chapters[currentChapterIndex - 1]
+                }
+                targetChapter.start?.let { start ->
+                    seekTo((start * 1000.0).toLong())
+                    return
+                }
+            }
+        }
+
+        player?.let {
+            if (it.currentPosition > 3000L || !it.hasPreviousMediaItem()) {
+                it.seekTo(0L)
+            } else {
+                it.seekToPreviousMediaItem()
+            }
+        }
+    }
+
+    fun setPlaybackSpeed(speed: Float) {
+        val clamped = speed.coerceIn(0.5f, 3.0f)
+        _playbackSpeed.value = clamped
+        player?.setPlaybackSpeed(clamped)
+    }
+
+    private fun startProgressTracking() {
+        stopProgressTracking()
+
+        uiProgressJob = scope.launch {
+            while (isActive) {
+                _currentTime.value = computeAbsoluteTimeMs()
+                if (totalBookDurationMs > 0L) {
+                    _duration.value = totalBookDurationMs
+                } else {
+                    val d = player?.duration ?: C.TIME_UNSET
+                    if (d != C.TIME_UNSET && d > 0L) {
+                        totalBookDurationMs = d
+                        _duration.value = d
+                    }
+                }
+                delay(250)
+            }
+        }
+
         sessionSyncJob = scope.launch {
             while (isActive) {
                 delay(SESSION_SYNC_INTERVAL_MS)
@@ -371,8 +863,7 @@ class GlobalAudioManager(
             }
         }
 
-        // Progress sync timer: 90 seconds
-        scope.launch {
+        periodicProgressSyncJob = scope.launch {
             while (isActive) {
                 delay(PROGRESS_SYNC_INTERVAL_MS)
                 syncProgressNow()
@@ -381,167 +872,235 @@ class GlobalAudioManager(
     }
 
     private fun stopProgressTracking() {
-        progressSyncJob?.cancel()
-        progressSyncJob = null
+        uiProgressJob?.cancel()
+        uiProgressJob = null
         sessionSyncJob?.cancel()
         sessionSyncJob = null
+        periodicProgressSyncJob?.cancel()
+        periodicProgressSyncJob = null
     }
 
-    private fun syncProgressNow() {
-        val item = _currentItem.value ?: return
-        val currentTimeSeconds = (_currentTime.value / 1000.0)
-        var durationSeconds = (_duration.value / 1000.0)
+    private data class SyncSnapshot(
+        val sessionId: String?,
+        val itemId: String,
+        val episodeId: String?,
+        val currentTimeSeconds: Double,
+        val durationSeconds: Double,
+        val deltaSeconds: Double
+    )
 
-        // Duration fallback: use item duration if player duration is invalid
-        if (durationSeconds <= 0.0) {
-            durationSeconds = item.media?.duration ?: 0.0
+    private fun captureSyncSnapshot(): SyncSnapshot? {
+        val item = _currentItem.value ?: return null
+        val episode = _currentEpisode.value
+        val currentSec = computeAbsoluteTimeMs() / 1000.0
+        val durationSec = (totalBookDurationMs / 1000.0).takeIf { it > 0.0 }
+            ?: episode?.resolvedDuration?.takeIf { it > 0.0 }
+            ?: item.media?.duration?.takeIf { it > 0.0 }
+            ?: 0.0
+        val now = System.currentTimeMillis()
+        val deltaSec = if (lastSessionSyncTime > 0L) {
+            ((now - lastSessionSyncTime) / 1000.0).coerceAtLeast(0.0)
+        } else {
+            0.0
         }
+        lastSessionSyncTime = now
+        return SyncSnapshot(
+            sessionId = currentSessionId,
+            itemId = item.id,
+            episodeId = episode?.id,
+            currentTimeSeconds = currentSec,
+            durationSeconds = durationSec,
+            deltaSeconds = deltaSec
+        )
+    }
 
-        if (durationSeconds <= 0.0) {
-            android.util.Log.w("GlobalAudioManager", "Cannot sync progress: duration is 0")
-            return
-        }
-
-        lastProgressSyncTime = System.currentTimeMillis()
-
-        scope.launch {
-            repository.updateProgress(
-                libraryItemId = item.id,
-                duration = durationSeconds,
-                currentTime = currentTimeSeconds,
-                isFinished = false
+    private suspend fun closeAndSyncSnapshot(snapshot: SyncSnapshot, isFinished: Boolean) {
+        if (snapshot.sessionId != null) {
+            repository.closeSession(
+                sessionId = snapshot.sessionId,
+                currentTime = if (snapshot.durationSeconds > 0.0) {
+                    if (isFinished) snapshot.durationSeconds else snapshot.currentTimeSeconds
+                } else null,
+                timeListened = if (snapshot.durationSeconds > 0.0) snapshot.deltaSeconds else null,
+                duration = snapshot.durationSeconds.takeIf { it > 0.0 }
             )
         }
-    }
-
-    private fun handleTrackEnded() {
-        if (player?.hasNextMediaItem() == true) {
-            player?.seekToNext()
-        } else {
-            // Mark as finished
-            val item = _currentItem.value ?: return
-            val durationSeconds = (_duration.value / 1000.0)
-            scope.launch {
-                repository.updateProgress(
-                    libraryItemId = item.id,
-                    duration = durationSeconds,
-                    currentTime = durationSeconds,
-                    isFinished = true
-                )
+        if (snapshot.durationSeconds > 0.0) {
+            repository.updateProgress(
+                libraryItemId = snapshot.itemId,
+                duration = snapshot.durationSeconds,
+                currentTime = if (isFinished) snapshot.durationSeconds else snapshot.currentTimeSeconds,
+                isFinished = isFinished,
+                episodeId = snapshot.episodeId
+            )
+            withContext(Dispatchers.Main.immediate) {
+                onProgressSynced?.invoke()
             }
         }
     }
 
-    // Session Management (Canonical ABS API)
-    private fun startPlaybackSession() {
-        val item = _currentItem.value ?: return
-
-        android.util.Log.d("GlobalAudioManager", "🚀 Starting playback session for: ${item.media?.metadata?.title}")
-
+    private fun syncProgressNow() {
+        val snapshot = captureSyncSnapshot() ?: return
+        if (snapshot.durationSeconds <= 0.0) return
         scope.launch {
-            val deviceId = android.provider.Settings.Secure.getString(
-                context.contentResolver,
-                android.provider.Settings.Secure.ANDROID_ID
+            repository.updateProgress(
+                libraryItemId = snapshot.itemId,
+                duration = snapshot.durationSeconds,
+                currentTime = snapshot.currentTimeSeconds,
+                isFinished = false,
+                episodeId = snapshot.episodeId
             )
+        }
+    }
 
-            val result = repository.startPlaybackSession(
-                itemId = item.id,
-                deviceId = deviceId,
-                model = android.os.Build.MODEL,
-                deviceName = android.os.Build.DEVICE
-            )
+    private fun handlePlaybackEnded() {
+        val p = player
+        if (p != null && p.hasNextMediaItem()) {
+            p.seekToNextMediaItem()
+            return
+        }
 
-            result.onSuccess { response ->
-                currentSessionId = response.id
-                lastSessionSyncTime = System.currentTimeMillis()
-                android.util.Log.d("GlobalAudioManager", "✅ Session started: ${response.id}")
-            }.onFailure { error ->
-                android.util.Log.e("GlobalAudioManager", "❌ Failed to start session: ${error.message}")
+        val finishedItem = _currentItem.value
+        val wasEpisode = _currentEpisode.value != null
+        cancelSleepTimer()
+        stopProgressTracking()
+        val snapshot = captureSyncSnapshot() ?: return
+        currentSessionId = null
+        scope.launch {
+            closeAndSyncSnapshot(snapshot, isFinished = true)
+            if (finishedItem != null && !wasEpisode) {
+                withContext(Dispatchers.Main.immediate) {
+                    onBookFinished?.invoke(finishedItem)
+                }
+            }
+        }
+    }
+
+    private fun startPlaybackSessionOnly() {
+        val item = _currentItem.value ?: return
+        val episodeId = _currentEpisode.value?.id
+        isStartingSession = true
+        scope.launch {
+            try {
+                val result = repository.startPlaybackSession(
+                    itemId = item.id,
+                    deviceId = getDeviceId(),
+                    model = Build.MODEL,
+                    deviceName = Build.DEVICE,
+                    episodeId = episodeId
+                )
+                result.onSuccess { response ->
+                    if (_currentItem.value?.id == item.id && _isPlaying.value) {
+                        currentSessionId = response.id
+                        lastSessionSyncTime = System.currentTimeMillis()
+                    }
+                }.onFailure { error ->
+                    Log.e(TAG, "Failed to start playback session: ${error.message}")
+                }
+            } finally {
+                isStartingSession = false
             }
         }
     }
 
     private fun syncSessionNow() {
         val sessionId = currentSessionId ?: return
-        val item = _currentItem.value ?: return
-
-        val currentTimeSeconds = (_currentTime.value / 1000.0)
-        var durationSeconds = (_duration.value / 1000.0)
-
-        // Duration fallback
-        if (durationSeconds <= 0.0) {
-            durationSeconds = item.media?.duration ?: 0.0
-        }
-
-        if (durationSeconds <= 0.0) {
-            android.util.Log.w("GlobalAudioManager", "Cannot sync session: duration is 0")
-            return
-        }
-
-        // Calculate delta time listened since last sync
-        val now = System.currentTimeMillis()
-        val deltaSeconds = ((now - lastSessionSyncTime) / 1000.0).coerceAtLeast(0.0)
-        lastSessionSyncTime = now
+        val snapshot = captureSyncSnapshot() ?: return
+        if (snapshot.durationSeconds <= 0.0) return
 
         scope.launch {
             repository.syncSession(
                 sessionId = sessionId,
-                currentTime = currentTimeSeconds,
-                timeListened = deltaSeconds,
-                duration = durationSeconds
+                currentTime = snapshot.currentTimeSeconds,
+                timeListened = snapshot.deltaSeconds,
+                duration = snapshot.durationSeconds
             ).onFailure { error ->
-                android.util.Log.e("GlobalAudioManager", "❌ Session sync failed: ${error.message}")
+                Log.e(TAG, "Session sync failed: ${error.message}")
             }
         }
     }
 
-    private suspend fun closeCurrentSession() {
-        val sessionId = currentSessionId ?: return
-        val item = _currentItem.value ?: return
-
-        android.util.Log.d("GlobalAudioManager", "🛑 Closing session: $sessionId")
-
-        val currentTimeSeconds = (_currentTime.value / 1000.0)
-        var durationSeconds = (_duration.value / 1000.0)
-
-        if (durationSeconds <= 0.0) {
-            durationSeconds = item.media?.duration ?: 0.0
-        }
-
-        // Calculate final delta
-        val now = System.currentTimeMillis()
-        val deltaSeconds = ((now - lastSessionSyncTime) / 1000.0).coerceAtLeast(0.0)
-
-        repository.closeSession(
-            sessionId = sessionId,
-            currentTime = if (durationSeconds > 0) currentTimeSeconds else null,
-            timeListened = if (durationSeconds > 0) deltaSeconds else null,
-            duration = if (durationSeconds > 0) durationSeconds else null
-        ).onSuccess {
-            android.util.Log.d("GlobalAudioManager", "✅ Session closed")
-            currentSessionId = null
-        }.onFailure { error ->
-            android.util.Log.e("GlobalAudioManager", "❌ Failed to close session: ${error.message}")
-            currentSessionId = null
+    private fun getDeviceId(): String {
+        return try {
+            Settings.Secure.getString(
+                appContext.contentResolver,
+                Settings.Secure.ANDROID_ID
+            ) ?: "android-tv-device"
+        } catch (_: Exception) {
+            "android-tv-device"
         }
     }
 
     fun release() {
-        scope.launch {
-            closeCurrentSession()
-        }
-        syncProgressNow()
+        val snapshot = captureSyncSnapshot()
+        currentSessionId = null
+        cancelSleepTimer()
+        loadJob?.cancel()
         stopProgressTracking()
+        releaseLoudnessEnhancer()
+
+        if (PlaybackSessionBridge.activeSession == mediaSession) {
+            PlaybackSessionBridge.activeSession = null
+        }
+        mediaSession?.release()
+        mediaSession = null
         player?.release()
         player = null
+        try {
+            appContext.stopService(Intent(appContext, PlaybackService::class.java))
+        } catch (_: Exception) {
+        }
         scope.cancel()
+
+        if (snapshot != null) {
+            CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+                try {
+                    if (snapshot.sessionId != null) {
+                        repository.closeSession(
+                            sessionId = snapshot.sessionId,
+                            currentTime = snapshot.currentTimeSeconds.takeIf { snapshot.durationSeconds > 0.0 },
+                            timeListened = snapshot.deltaSeconds.takeIf { snapshot.durationSeconds > 0.0 },
+                            duration = snapshot.durationSeconds.takeIf { it > 0.0 }
+                        )
+                    }
+                    if (snapshot.durationSeconds > 0.0) {
+                        repository.updateProgress(
+                            libraryItemId = snapshot.itemId,
+                            duration = snapshot.durationSeconds,
+                            currentTime = snapshot.currentTimeSeconds,
+                            isFinished = false,
+                            episodeId = snapshot.episodeId
+                        )
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "Final progress sync failed during release: ${e.message}")
+                }
+            }
+        }
     }
 
     sealed class LoadingStatus {
-        object Idle : LoadingStatus()
-        object Loading : LoadingStatus()
-        object Buffering : LoadingStatus()
-        object Ready : LoadingStatus()
+        data object Idle : LoadingStatus()
+        data object Loading : LoadingStatus()
+        data object Buffering : LoadingStatus()
+        data object Ready : LoadingStatus()
         data class Error(val message: String) : LoadingStatus()
+    }
+
+    sealed class SleepTimerState {
+        data object Off : SleepTimerState()
+        data class Countdown(val remainingSeconds: Long) : SleepTimerState()
+        data object EndOfChapter : SleepTimerState()
+    }
+
+    companion object {
+        private const val TAG = "GlobalAudioManager"
+        private const val SESSION_SYNC_INTERVAL_MS = 15_000L
+        private const val PROGRESS_SYNC_INTERVAL_MS = 90_000L
+        private const val SLEEP_FADE_SECONDS = 5L
+        private const val SMART_REWIND_THRESHOLD_MS = 120_000L
+        private const val SMART_REWIND_MS = 5_000L
+        const val DEFAULT_SKIP_BACKWARD_SECONDS = 10
+        const val DEFAULT_SKIP_FORWARD_SECONDS = 30
     }
 }

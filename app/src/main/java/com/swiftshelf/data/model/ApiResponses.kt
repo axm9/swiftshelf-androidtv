@@ -7,8 +7,38 @@ data class LibraryItemsResponse(
     val page: Int?
 )
 
+data class ItemsInProgressResponse(
+    val libraryItems: List<LibraryItem> = emptyList()
+)
+
+data class UserMePayload(
+    val id: String? = null,
+    val username: String? = null,
+    val mediaProgress: List<UserMediaProgress>? = null,
+    val bookmarks: List<AudioBookmark>? = null
+)
+
+/**
+ * Supports both top-level user JSON (`GET /api/me`) and `{ "user": ... }` wrappers.
+ */
+data class UserMeResponse(
+    val id: String? = null,
+    val username: String? = null,
+    val mediaProgress: List<UserMediaProgress>? = null,
+    val bookmarks: List<AudioBookmark>? = null,
+    val user: UserMePayload? = null
+) {
+    val resolvedUsername: String?
+        get() = username?.takeIf { it.isNotBlank() } ?: user?.username?.takeIf { it.isNotBlank() }
+
+    val resolvedMediaProgress: List<UserMediaProgress>
+        get() = mediaProgress ?: user?.mediaProgress ?: emptyList()
+
+    val resolvedBookmarks: List<AudioBookmark>
+        get() = bookmarks ?: user?.bookmarks ?: emptyList()
+}
+
 data class ProgressUpdateRequest(
-    val libraryItemId: String,
     val duration: Double,
     val progress: Double,
     val currentTime: Double,
@@ -17,20 +47,28 @@ data class ProgressUpdateRequest(
 
 // Playback Session Models (Canonical ABS API)
 data class PlaybackSessionResponse(
-    val id: String,                         // Session ID
-    val audioTracks: List<PlaybackTrack>,
-    val duration: Double?
+    val id: String,
+    val libraryItemId: String? = null,
+    val audioTracks: List<PlaybackTrack>? = null,
+    val chapters: List<Chapter>? = null,
+    val duration: Double? = null,
+    val currentTime: Double? = null,
+    val startTime: Double? = null
 )
 
 data class PlaybackTrack(
+    val index: Int? = null,
+    val startOffset: Double? = null,
+    val duration: Double? = null,
+    val title: String? = null,
     val contentUrl: String,
-    val mimeType: String,
-    val duration: Double?
+    val mimeType: String? = null
 )
 
 data class SessionStartRequest(
     val deviceInfo: DeviceInfo,
-    val supportedMimeTypes: List<String>
+    val supportedMimeTypes: List<String>,
+    val mediaPlayer: String = "ExoPlayer"
 )
 
 data class DeviceInfo(
@@ -44,7 +82,7 @@ data class DeviceInfo(
 
 data class SessionSyncRequest(
     val currentTime: Double,
-    val timeListened: Double,               // Delta since last sync
+    val timeListened: Double, // Delta since last sync
     val duration: Double
 )
 
