@@ -8,6 +8,9 @@ import retrofit2.http.*
 interface AudiobookshelfApi {
 
     // Login (no auth required)
+    // `x-return-tokens: true` asks Audiobookshelf 2.26+ to put the refresh token in the body
+    // (instead of only a browser cookie). Older servers ignore the header.
+    @Headers("x-return-tokens: true")
     @POST("login")
     suspend fun login(
         @Body request: LoginRequest

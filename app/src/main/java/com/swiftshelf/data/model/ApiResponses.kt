@@ -92,13 +92,24 @@ data class LoginRequest(
     val password: String
 )
 
+// Fields are nullable on purpose: Gson ignores Kotlin null-safety, and Audiobookshelf has changed
+// this payload across versions (3.0 removed the legacy `token`). Missing fields must not crash.
 data class LoginResponse(
-    val user: LoginUser,
+    val user: LoginUser?,
     val userDefaultLibraryId: String?
 )
 
 data class LoginUser(
-    val id: String,
-    val username: String,
-    val token: String
-)
+    val id: String?,
+    val username: String?,
+    /** Legacy non-expiring token. Returned by Audiobookshelf before 3.0, removed in 3.0. */
+    val token: String? = null,
+    /** Short-lived JWT (Audiobookshelf 2.26+). */
+    val accessToken: String? = null,
+    /** Long-lived refresh token, only returned when the request sends `x-return-tokens: true`. */
+    val refreshToken: String? = null
+) {
+    /** The token to send as `Authorization: Bearer`, preferring the new access token. */
+    val bearerToken: String?
+        get() = accessToken?.takeIf { it.isNotBlank() } ?: token?.takeIf { it.isNotBlank() }
+}

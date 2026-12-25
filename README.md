@@ -18,6 +18,7 @@ A native Android TV client for [Audiobookshelf](https://www.audiobookshelf.org/)
 
 ### Bug Fixes & Stability Audit
 - **Audiobookshelf API compatibility**: Fixed progress sync endpoint (`PATCH /api/me/progress/{id}`), user profile resolution (`/api/me`), Continue Listening (`/api/me/items-in-progress`), and `expanded=1` item detail loading.
+- **Audiobookshelf 3.0 sign-in**: Username/password sign-in uses the new access + refresh tokens (`x-return-tokens`, `POST /auth/refresh`), refreshes expired access tokens automatically, and still accepts the legacy `token` from older servers. A missing token now shows a clear message instead of crashing.
 - **URL normalization & local connections**: Robust host URL normalization with automatic protocol handling and optional default `:13378` port for local IP/LAN connections.
 - **Multi-file audiobook playback & seeking**: Fixed chapter/track boundaries, multi-file offset seeking, and accurate Media3 `MediaSession` state reporting.
 - **Lifecycle & memory hygiene**: Fixed coroutine and playback session leaks across server switches, item selections, and player restarts; centralized Coil image loading onto the active authenticated OkHttp client.
