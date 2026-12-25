@@ -195,4 +195,89 @@ class AuthenticationTest {
         assertFalse(response.isSuccessful)
         assertEquals(HttpURLConnection.HTTP_INTERNAL_ERROR, response.code())
     }
+
+    @Test
+    fun `login against Audiobookshelf 3_0 uses accessToken when legacy token is missing`() = runTest {
+        mockWebServer.enqueue(
+            MockResponse()
+                .setResponseCode(HttpURLConnection.HTTP_OK)
+                .setBody(
+                    """
+                    {
+                        "user": {
+                            "id": "user-123",
+                            "username": "testuser",
+                            "accessToken": "access-1",
+                            "refreshToken": "refresh-1"
+                        },
+                        "userDefaultLibraryId": "lib-456"
+                    }
+                    """.trimIndent()
+                )
+        )
+
+        api = RetrofitClient.createUnauthenticatedApi(mockWebServer.url("/").toString())
+        val response = api.login(LoginRequest(username = "testuser", password = "testpass"))
+
+        val user = response.body()?.user
+        assertNull(user?.token)
+        assertEquals("access-1", user?.bearerToken)
+        assertEquals("refresh-1", user?.refreshToken)
+        assertEquals("true", mockWebServer.takeRequest().getHeader("x-return-tokens"))
+    }
+
+    @Test
+    fun `legacy login response still yields a bearer token`() {
+        val user = com.swiftshelf.data.model.LoginUser(id = "u", username = "n", token = "legacy-1")
+        assertEquals("legacy-1", user.bearerToken)
+        val empty = com.swiftshelf.data.model.LoginUser(id = "u", username = "n")
+        assertNull(empty.bearerToken)
+    }
+
+    @Test
+    fun `expired access token is refreshed and the request retried`() = runTest {
+        mockWebServer.enqueue(MockResponse().setResponseCode(HttpURLConnection.HTTP_UNAUTHORIZED))
+        mockWebServer.enqueue(
+            MockResponse()
+                .setResponseCode(HttpURLConnection.HTTP_OK)
+                .setBody("""{"user": {"id": "u", "username": "n", "accessToken": "access-2", "refreshToken": "refresh-2"}}""")
+        )
+        mockWebServer.enqueue(
+            MockResponse()
+                .setResponseCode(HttpURLConnection.HTTP_OK)
+                .setBody("""{"libraries": []}""")
+        )
+
+        var persisted: List<String>? = null
+        RetrofitClient.onTokensRefreshed = { _, oldRefresh, newAccess, newRefresh ->
+            persisted = listOf(oldRefresh, newAccess, newRefresh)
+        }
+        try {
+            RetrofitClient.initialize(mockWebServer.url("/").toString(), "access-1", refreshToken = "refresh-1")
+            val response = RetrofitClient.getApi().getLibraries()
+
+            assertTrue(response.isSuccessful)
+            assertEquals("Bearer access-1", mockWebServer.takeRequest().getHeader("Authorization"))
+            val refreshRequest = mockWebServer.takeRequest()
+            assertEquals("/auth/refresh", refreshRequest.path)
+            assertEquals("refresh-1", refreshRequest.getHeader("x-refresh-token"))
+            assertEquals("Bearer access-2", mockWebServer.takeRequest().getHeader("Authorization"))
+            assertEquals(listOf("refresh-1", "access-2", "refresh-2"), persisted)
+            assertEquals("access-2", RetrofitClient.currentAccessToken())
+            assertEquals("refresh-2", RetrofitClient.currentRefreshToken())
+        } finally {
+            RetrofitClient.onTokensRefreshed = null
+        }
+    }
+
+    @Test
+    fun `api key session does not try to refresh on 401`() = runTest {
+        mockWebServer.enqueue(MockResponse().setResponseCode(HttpURLConnection.HTTP_UNAUTHORIZED))
+
+        RetrofitClient.initialize(mockWebServer.url("/").toString(), "api-key-1")
+        val response = RetrofitClient.getApi().getLibraries()
+
+        assertEquals(HttpURLConnection.HTTP_UNAUTHORIZED, response.code())
+        assertEquals(1, mockWebServer.requestCount)
+    }
 }

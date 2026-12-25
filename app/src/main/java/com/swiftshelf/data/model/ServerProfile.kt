@@ -7,7 +7,10 @@ data class ServerProfile(
     val id: String = UUID.randomUUID().toString(),
     val name: String = "",
     val hostUrl: String,
+    /** Bearer token: an API key, a legacy login token, or (ABS 2.26+/3.x) the current access token. */
     val apiKey: String,
+    /** ABS 2.26+/3.x refresh token for username/password sign-ins; null for API keys and legacy tokens. */
+    val refreshToken: String? = null,
     val username: String? = null,
     val selectedLibraryIds: Set<String> = emptySet(),
     val currentLibraryId: String? = null

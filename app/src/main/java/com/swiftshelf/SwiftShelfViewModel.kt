@@ -323,6 +323,9 @@ class SwiftShelfViewModel(
     private var persistedCurrentLibraryId: String? = null
 
     init {
+        RetrofitClient.onTokensRefreshed = { baseUrl, oldRefresh, newAccess, newRefresh ->
+            persistRefreshedTokens(baseUrl, oldRefresh, newAccess, newRefresh)
+        }
         loadSavedSettingsAndCheckLogin()
         // Keep bookmarks automatically synced whenever the active audiobook changes
         viewModelScope.launch {
@@ -364,7 +367,8 @@ class SwiftShelfViewModel(
                 key = initialServer.apiKey,
                 serverLabel = initialServer.name,
                 existingServerId = initialServer.id,
-                useAutoLocalPort = false
+                useAutoLocalPort = false,
+                refreshToken = initialServer.refreshToken
             )
         } else {
             _uiState.value = UiState.Login
@@ -440,7 +444,8 @@ class SwiftShelfViewModel(
             key = target.apiKey,
             serverLabel = target.name,
             existingServerId = target.id,
-            useAutoLocalPort = false
+            useAutoLocalPort = false,
+            refreshToken = target.refreshToken
         )
     }
 
@@ -476,7 +481,8 @@ class SwiftShelfViewModel(
         key: String,
         serverLabel: String,
         existingServerId: String?,
-        useAutoLocalPort: Boolean
+        useAutoLocalPort: Boolean,
+        refreshToken: String? = null
     ) {
         viewModelScope.launch {
             _isConnecting.value = true
@@ -490,7 +496,9 @@ class SwiftShelfViewModel(
                     return@launch
                 }
 
-                RetrofitClient.initialize(normalizedHost, cleanKey, autoDefaultLocalPort = false)
+                RetrofitClient.initialize(
+                    normalizedHost, cleanKey, autoDefaultLocalPort = false, refreshToken = refreshToken
+                )
                 val newRepo = AudiobookRepository()
                 newRepo.getLibraries().onSuccess { libs ->
                     repository = newRepo
@@ -498,7 +506,13 @@ class SwiftShelfViewModel(
                     onConnectionSuccess(libs, normalizedHost, cleanKey, user?.resolvedUsername, serverLabel, existingServerId)
                 }.onFailure { error ->
                     restoreActiveClientIfAdding()
-                    _errorMessage.value = error.message ?: "Connection failed"
+                    val message = error.message
+                    _errorMessage.value = if (existingServerId != null && message?.endsWith(": 401") == true) {
+                        // Typical after upgrading to Audiobookshelf 3.0: the saved legacy token was removed.
+                        "Your sign-in for this server has expired. Please sign in again with your username and password."
+                    } else {
+                        message ?: "Connection failed"
+                    }
                     _uiState.value = UiState.Login
                 }
             } catch (e: Exception) {
@@ -532,17 +546,27 @@ class SwiftShelfViewModel(
                 val unauthApi = RetrofitClient.createUnauthenticatedApi(normalizedHost, autoDefaultLocalPort = false)
                 val loginResponse = unauthApi.login(LoginRequest(username = username, password = password))
 
-                if (loginResponse.isSuccessful && loginResponse.body() != null) {
-                    val loginBody = loginResponse.body()!!
-                    val token = loginBody.user.token
-                    RetrofitClient.initialize(normalizedHost, token, autoDefaultLocalPort = false)
+                val loginUser = if (loginResponse.isSuccessful) loginResponse.body()?.user else null
+                if (loginResponse.isSuccessful) {
+                    // ABS 2.26+/3.x: accessToken (+ refreshToken). Older servers: legacy `token`.
+                    val token = loginUser?.bearerToken
+                    if (token == null || loginUser == null) {
+                        _errorMessage.value = "Signed in, but the server didn't send a sign-in token. " +
+                            "Check that your Audiobookshelf server is up to date, or sign in with an API key."
+                        _uiState.value = UiState.Login
+                        return@launch
+                    }
+                    RetrofitClient.initialize(
+                        normalizedHost, token, autoDefaultLocalPort = false,
+                        refreshToken = loginUser.refreshToken
+                    )
                     val newRepo = AudiobookRepository()
 
                     newRepo.getLibraries().onSuccess { libs ->
                         repository = newRepo
                         onConnectionSuccess(
                             libs, normalizedHost, token,
-                            loginBody.user.username.ifBlank { username }, serverLabel, null
+                            loginUser.username?.takeIf { it.isNotBlank() } ?: username, serverLabel, null
                         )
                     }.onFailure { error ->
                         restoreActiveClientIfAdding()
@@ -569,20 +593,46 @@ class SwiftShelfViewModel(
     private fun restoreActiveClientIfAdding() {
         if (!_isAddingServer.value) return
         val current = activeServer.value ?: return
-        RetrofitClient.initialize(current.hostUrl, current.apiKey, autoDefaultLocalPort = false)
+        RetrofitClient.initialize(
+            current.hostUrl, current.apiKey, autoDefaultLocalPort = false, refreshToken = current.refreshToken
+        )
         repository = AudiobookRepository()
+    }
+
+    /** Saves tokens that Audiobookshelf rotated during a refresh, so the next app start still works. */
+    private fun persistRefreshedTokens(baseUrl: String, oldRefresh: String, newAccess: String, newRefresh: String) {
+        val host = baseUrl.trimEnd('/')
+        val updated = _servers.updateAndGet { list ->
+            list.map { profile ->
+                if (profile.refreshToken == oldRefresh && profile.hostUrl.trimEnd('/').equals(host, ignoreCase = true)) {
+                    profile.copy(apiKey = newAccess, refreshToken = newRefresh)
+                } else {
+                    profile
+                }
+            }
+        }
+        securePrefs.saveServers(updated)
+        val active = updated.firstOrNull { it.id == _activeServerId.value }
+        if (active != null && active.refreshToken == newRefresh) {
+            _apiKey.value = newAccess
+            securePrefs.saveApiKey(newAccess)
+        }
     }
 
     private fun onConnectionSuccess(
         libs: List<LibrarySummary>,
         normalizedHost: String,
-        token: String,
+        connectedToken: String,
         username: String?,
         serverLabel: String,
         existingServerId: String?
     ) {
         cancelLibraryAndSelectionJobs()
         clearInMemoryLibraryCaches()
+
+        // The client may have refreshed the access token while connecting; store what it uses now.
+        val token = RetrofitClient.currentAccessToken() ?: connectedToken
+        val refreshToken = RetrofitClient.currentRefreshToken()
 
         _libraries.value = libs
         _isAddingServer.value = false
@@ -609,6 +659,7 @@ class SwiftShelfViewModel(
             name = resolvedName,
             hostUrl = normalizedHost,
             apiKey = token,
+            refreshToken = refreshToken,
             username = resolvedUsername,
             selectedLibraryIds = initialSelectedLibs,
             currentLibraryId = initialCurrentLib
