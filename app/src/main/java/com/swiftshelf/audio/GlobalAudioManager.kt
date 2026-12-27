@@ -11,14 +11,18 @@ import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
+import androidx.media3.common.Format
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionParameters
+import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.DecoderReuseEvaluation
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.audio.AudioCapabilities
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
@@ -55,6 +59,7 @@ class GlobalAudioManager(
     private var player: ExoPlayer? = null
     private var mediaSession: MediaSession? = null
     private var loudnessEnhancer: LoudnessEnhancer? = null
+    private var silenceMonitor: SilenceMonitorAudioProcessor? = null
 
     private val scope = CoroutineScope(Dispatchers.Main.immediate + SupervisorJob())
     private var loadJob: Job? = null
@@ -62,6 +67,12 @@ class GlobalAudioManager(
     private var sessionSyncJob: Job? = null
     private var periodicProgressSyncJob: Job? = null
     private var sleepTimerJob: Job? = null
+    private var silenceWatchdogJob: Job? = null
+
+    // Silence watchdog / diagnostics state
+    private var lastSilenceRecoveryAtMs: Long = 0L
+    private var silenceRecoveriesThisItem: Int = 0
+    private var lastLoggedChapterIndex: Int = -1
 
     // Configurable audio / soundbar / skip preferences
     private var skipBackwardSeconds: Int = initialSkipBackwardSeconds.coerceIn(5, 120)
@@ -128,6 +139,8 @@ class GlobalAudioManager(
 
     private fun buildRenderersFactory(): DefaultRenderersFactory {
         val mode = audioOutputMode
+        val monitor = SilenceMonitorAudioProcessor()
+        silenceMonitor = monitor
         return object : DefaultRenderersFactory(appContext) {
             @Suppress("DEPRECATION")
             override fun buildAudioSink(
@@ -144,6 +157,7 @@ class GlobalAudioManager(
                     DefaultAudioSink.Builder(context)
                 }
                 return builder
+                    .setAudioProcessors(arrayOf<AudioProcessor>(monitor))
                     .setEnableFloatOutput(false)
                     .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
                     .build()
@@ -173,6 +187,7 @@ class GlobalAudioManager(
 
         exoPlayer.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(state: Int) {
+                Log.d(AUDIO_TAG, "state=${stateName(state)} pos=${formatAbs(computeAbsoluteTimeMs())} playWhenReady=${exoPlayer.playWhenReady}")
                 when (state) {
                     Player.STATE_READY -> {
                         if (totalBookDurationMs <= 0L) {
@@ -220,20 +235,99 @@ class GlobalAudioManager(
                         startPlaybackSessionOnly()
                     }
                 } else if (!isPlayingNow && wasPlaying) {
-                    lastPausedAtMs = System.currentTimeMillis()
                     stopProgressTracking()
-                    val snapshot = captureSyncSnapshot()
-                    if (snapshot != null) {
-                        currentSessionId = null
-                        scope.launch {
-                            closeAndSyncSnapshot(snapshot, isFinished = false)
-                        }
+                    if (exoPlayer.playWhenReady && exoPlayer.playbackState != Player.STATE_ENDED) {
+                        // Not a pause: the player is buffering or audio focus is suppressing it.
+                        // Keep the Audiobookshelf session open. Closing it here used to end and
+                        // restart the server session on every short rebuffer.
+                        Log.w(
+                            AUDIO_TAG,
+                            "stalled at ${formatAbs(computeAbsoluteTimeMs())} state=${stateName(exoPlayer.playbackState)} " +
+                                "suppression=${exoPlayer.playbackSuppressionReason}"
+                        )
+                        syncSessionNow()
+                    } else if (exoPlayer.playbackState != Player.STATE_ENDED) {
+                        closeSessionForPause()
                     }
                 }
             }
 
+            override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                // Paused while already stalled: onIsPlayingChanged won't fire again, so close here.
+                if (!playWhenReady && !_isPlaying.value && currentSessionId != null) {
+                    closeSessionForPause()
+                }
+            }
+
+            override fun onPositionDiscontinuity(
+                oldPosition: Player.PositionInfo,
+                newPosition: Player.PositionInfo,
+                reason: Int
+            ) {
+                if (reason == Player.DISCONTINUITY_REASON_SEEK || reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT) {
+                    silenceMonitor?.resetSilence()
+                }
+                Log.d(
+                    AUDIO_TAG,
+                    "discontinuity reason=$reason item ${oldPosition.mediaItemIndex}@${oldPosition.positionMs}ms -> " +
+                        "${newPosition.mediaItemIndex}@${newPosition.positionMs}ms"
+                )
+            }
+
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
                 updateCurrentTrackInfo()
+                Log.i(AUDIO_TAG, "track transition -> index=${exoPlayer.currentMediaItemIndex} reason=$reason")
+            }
+        })
+
+        exoPlayer.addAnalyticsListener(object : AnalyticsListener {
+            override fun onAudioInputFormatChanged(
+                eventTime: AnalyticsListener.EventTime,
+                format: Format,
+                decoderReuseEvaluation: DecoderReuseEvaluation?
+            ) {
+                Log.i(
+                    AUDIO_TAG,
+                    "audio format at ${formatAbs(computeAbsoluteTimeMs())}: ${format.sampleMimeType} codecs=${format.codecs} " +
+                        "rate=${format.sampleRate} channels=${format.channelCount} pcm=${format.pcmEncoding} " +
+                        "reuse=${decoderReuseEvaluation?.result}"
+                )
+            }
+
+            override fun onAudioDecoderInitialized(
+                eventTime: AnalyticsListener.EventTime,
+                decoderName: String,
+                initializedTimestampMs: Long,
+                initializationDurationMs: Long
+            ) {
+                Log.i(AUDIO_TAG, "audio decoder initialized: $decoderName")
+            }
+
+            override fun onAudioUnderrun(
+                eventTime: AnalyticsListener.EventTime,
+                bufferSize: Int,
+                bufferSizeMs: Long,
+                elapsedSinceLastFeedMs: Long
+            ) {
+                Log.w(
+                    AUDIO_TAG,
+                    "audio underrun at ${formatAbs(computeAbsoluteTimeMs())} bufferMs=$bufferSizeMs sinceLastFeedMs=$elapsedSinceLastFeedMs"
+                )
+            }
+
+            override fun onAudioSinkError(eventTime: AnalyticsListener.EventTime, audioSinkError: Exception) {
+                Log.e(AUDIO_TAG, "audio sink error at ${formatAbs(computeAbsoluteTimeMs())}", audioSinkError)
+            }
+
+            override fun onAudioCodecError(eventTime: AnalyticsListener.EventTime, audioCodecError: Exception) {
+                Log.e(AUDIO_TAG, "audio codec error at ${formatAbs(computeAbsoluteTimeMs())}", audioCodecError)
+            }
+
+            override fun onPlaybackSuppressionReasonChanged(
+                eventTime: AnalyticsListener.EventTime,
+                playbackSuppressionReason: Int
+            ) {
+                Log.i(AUDIO_TAG, "playback suppression reason=$playbackSuppressionReason")
             }
         })
 
@@ -243,6 +337,15 @@ class GlobalAudioManager(
             .build()
         mediaSession = session
         PlaybackSessionBridge.activeSession = session
+    }
+
+    private fun closeSessionForPause() {
+        lastPausedAtMs = System.currentTimeMillis()
+        val snapshot = captureSyncSnapshot() ?: return
+        currentSessionId = null
+        scope.launch {
+            closeAndSyncSnapshot(snapshot, isFinished = false)
+        }
     }
 
     private fun startBackgroundPlaybackService() {
@@ -486,6 +589,10 @@ class GlobalAudioManager(
                 }
 
                 playableTracks = builtTracks
+                silenceRecoveriesThisItem = 0
+                lastSilenceRecoveryAtMs = 0L
+                lastLoggedChapterIndex = -1
+                logSessionInfo(session, builtTracks, effectiveItem)
                 _currentItem.value = effectiveItem
                 _currentEpisode.value = effectiveEpisode
 
@@ -843,6 +950,7 @@ class GlobalAudioManager(
         uiProgressJob = scope.launch {
             while (isActive) {
                 _currentTime.value = computeAbsoluteTimeMs()
+                logChapterCrossing(_currentTime.value)
                 if (totalBookDurationMs > 0L) {
                     _duration.value = totalBookDurationMs
                 } else {
@@ -869,6 +977,104 @@ class GlobalAudioManager(
                 syncProgressNow()
             }
         }
+
+        silenceWatchdogJob = scope.launch {
+            while (isActive) {
+                delay(1_000L)
+                checkForStuckSilence()
+            }
+        }
+    }
+
+    /**
+     * Some m4b files change audio settings (for example mono to stereo, or a different sample rate)
+     * part-way through, usually at a chapter edge. The decoder then keeps running but outputs
+     * silence until it is reset by a seek, which matches "rewinding brings the sound back".
+     * This watches for a long run of decoded silence while playing and does that seek for the user.
+     */
+    private fun checkForStuckSilence() {
+        val p = player ?: return
+        val monitor = silenceMonitor ?: return
+        if (!p.isPlaying) return
+        val silentMs = monitor.silentDurationMs
+        if (silentMs < SILENCE_RECOVERY_AFTER_MS) return
+
+        val now = System.currentTimeMillis()
+        val absMs = computeAbsoluteTimeMs()
+        if (now - lastSilenceRecoveryAtMs < SILENCE_RECOVERY_COOLDOWN_MS) {
+            Log.w(AUDIO_TAG, "still silent ${silentMs}ms at ${formatAbs(absMs)} after a recovery; leaving it (file may be silent here)")
+            monitor.resetSilence()
+            return
+        }
+        if (silenceRecoveriesThisItem >= SILENCE_MAX_RECOVERIES_PER_ITEM) {
+            monitor.resetSilence()
+            return
+        }
+
+        lastSilenceRecoveryAtMs = now
+        silenceRecoveriesThisItem++
+        Log.w(
+            AUDIO_TAG,
+            "decoded audio silent for ${silentMs}ms at ${formatAbs(absMs)} (chapter ${currentChapterIndex(absMs)}); " +
+                "re-seeking to reset the decoder (recovery #$silenceRecoveriesThisItem)"
+        )
+        monitor.resetSilence()
+        val targetMs = (absMs - SILENCE_RECOVERY_REWIND_MS).coerceAtLeast(0L)
+        seekToAbsoluteTime(targetMs / 1000.0)
+        _currentTime.value = targetMs
+    }
+
+    private fun currentChapterIndex(absMs: Long): Int {
+        val chapters = (_currentEpisode.value?.chapters ?: _currentItem.value?.media?.chapters)
+            ?.filter { it.start != null }
+            ?.sortedBy { it.start!! }
+            ?: return -1
+        val sec = absMs / 1000.0
+        return chapters.indexOfLast { (it.start ?: 0.0) <= sec }
+    }
+
+    private fun logChapterCrossing(absMs: Long) {
+        val idx = currentChapterIndex(absMs)
+        if (idx < 0 || idx == lastLoggedChapterIndex) return
+        if (lastLoggedChapterIndex >= 0) {
+            val monitor = silenceMonitor
+            Log.i(
+                AUDIO_TAG,
+                "chapter ${lastLoggedChapterIndex} -> $idx at ${formatAbs(absMs)} " +
+                    "lastPeak=${monitor?.lastPeak} silentMs=${monitor?.silentDurationMs}"
+            )
+        }
+        lastLoggedChapterIndex = idx
+    }
+
+    private fun logSessionInfo(
+        session: com.swiftshelf.data.model.PlaybackSessionResponse?,
+        tracks: List<PlayableTrack>,
+        item: LibraryItem
+    ) {
+        Log.i(
+            AUDIO_TAG,
+            "loaded item=${item.id} session=${session?.id} playMethod=${session?.playMethod} " +
+                "mediaPlayer=${session?.mediaPlayer} tracks=${tracks.size} chapters=${item.media?.chapters?.size ?: 0} " +
+                "outputMode=$audioOutputMode skipSilence=$skipSilenceEnabled speechBoostDb=$speechBoostDb"
+        )
+        session?.audioTracks?.forEach { t ->
+            val path = t.contentUrl.substringBefore('?')
+            Log.i(AUDIO_TAG, "  track ${t.index} mime=${t.mimeType} start=${t.startOffset} dur=${t.duration} path=$path")
+        }
+    }
+
+    private fun stateName(state: Int): String = when (state) {
+        Player.STATE_IDLE -> "IDLE"
+        Player.STATE_BUFFERING -> "BUFFERING"
+        Player.STATE_READY -> "READY"
+        Player.STATE_ENDED -> "ENDED"
+        else -> state.toString()
+    }
+
+    private fun formatAbs(ms: Long): String {
+        val total = ms / 1000L
+        return "%d:%02d:%02d".format(total / 3600L, (total % 3600L) / 60L, total % 60L)
     }
 
     private fun stopProgressTracking() {
@@ -878,6 +1084,8 @@ class GlobalAudioManager(
         sessionSyncJob = null
         periodicProgressSyncJob?.cancel()
         periodicProgressSyncJob = null
+        silenceWatchdogJob?.cancel()
+        silenceWatchdogJob = null
     }
 
     private data class SyncSnapshot(
@@ -1095,6 +1303,12 @@ class GlobalAudioManager(
 
     companion object {
         private const val TAG = "GlobalAudioManager"
+        /** Filter logcat with this tag to see playback diagnostics. */
+        private const val AUDIO_TAG = "SwiftShelfAudio"
+        private const val SILENCE_RECOVERY_AFTER_MS = 6_000L
+        private const val SILENCE_RECOVERY_COOLDOWN_MS = 30_000L
+        private const val SILENCE_RECOVERY_REWIND_MS = 2_000L
+        private const val SILENCE_MAX_RECOVERIES_PER_ITEM = 50
         private const val SESSION_SYNC_INTERVAL_MS = 15_000L
         private const val PROGRESS_SYNC_INTERVAL_MS = 90_000L
         private const val SLEEP_FADE_SECONDS = 5L

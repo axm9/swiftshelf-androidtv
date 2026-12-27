@@ -53,7 +53,10 @@ data class PlaybackSessionResponse(
     val chapters: List<Chapter>? = null,
     val duration: Double? = null,
     val currentTime: Double? = null,
-    val startTime: Double? = null
+    val startTime: Double? = null,
+    /** 0 = direct play, 1 = direct stream, 2 = transcode (HLS), 3 = local. */
+    val playMethod: Int? = null,
+    val mediaPlayer: String? = null
 )
 
 data class PlaybackTrack(
