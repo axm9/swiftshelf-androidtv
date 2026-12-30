@@ -68,6 +68,8 @@ class GlobalAudioManager(
     private var periodicProgressSyncJob: Job? = null
     private var sleepTimerJob: Job? = null
     private var silenceWatchdogJob: Job? = null
+    private var stallRecoveryJob: Job? = null
+    private var errorRetriesThisItem: Int = 0
 
     // Silence watchdog / diagnostics state
     private var lastSilenceRecoveryAtMs: Long = 0L
@@ -216,7 +218,8 @@ class GlobalAudioManager(
             }
 
             override fun onPlayerError(error: PlaybackException) {
-                Log.e(TAG, "ExoPlayer error: ${error.errorCodeName}", error)
+                Log.e(AUDIO_TAG, "player error at ${formatAbs(computeAbsoluteTimeMs())} track=${exoPlayer.currentMediaItemIndex}: ${error.errorCodeName}", error)
+                if (tryRecoverFromNetworkError(error)) return
                 _loadingStatus.value = LoadingStatus.Error(
                     error.localizedMessage ?: "Playback error (${error.errorCodeName})"
                 )
@@ -227,6 +230,8 @@ class GlobalAudioManager(
                 _isPlaying.value = isPlayingNow
 
                 if (isPlayingNow && !wasPlaying) {
+                    stallRecoveryJob?.cancel()
+                    stallRecoveryJob = null
                     lastSessionSyncTime = System.currentTimeMillis()
                     lastPausedAtMs = 0L
                     startBackgroundPlaybackService()
@@ -246,6 +251,7 @@ class GlobalAudioManager(
                                 "suppression=${exoPlayer.playbackSuppressionReason}"
                         )
                         syncSessionNow()
+                        scheduleStallRecovery()
                     } else if (exoPlayer.playbackState != Player.STATE_ENDED) {
                         closeSessionForPause()
                     }
@@ -339,7 +345,49 @@ class GlobalAudioManager(
         PlaybackSessionBridge.activeSession = session
     }
 
+    /**
+     * Multi-file books switch to a new file at each chapter. If the player is still stuck loading
+     * after [STALL_RECOVERY_AFTER_MS], re-seek to the same spot, which opens a fresh request for the
+     * file (what a manual seek does).
+     */
+    private fun scheduleStallRecovery() {
+        stallRecoveryJob?.cancel()
+        stallRecoveryJob = scope.launch {
+            delay(STALL_RECOVERY_AFTER_MS)
+            val p = player ?: return@launch
+            if (p.playWhenReady && !p.isPlaying && p.playbackState == Player.STATE_BUFFERING) {
+                val absMs = computeAbsoluteTimeMs()
+                Log.w(AUDIO_TAG, "still loading after ${STALL_RECOVERY_AFTER_MS}ms at ${formatAbs(absMs)} track=${p.currentMediaItemIndex}; re-seeking")
+                seekToAbsoluteTime(absMs / 1000.0)
+                scheduleStallRecovery()
+            }
+        }
+    }
+
+    /** Retries a failed file load (for example at a file switch) a few times before showing an error. */
+    private fun tryRecoverFromNetworkError(error: PlaybackException): Boolean {
+        val p = player ?: return false
+        val isNetworkError = error.errorCode in 2000..2999
+        if (!isNetworkError || errorRetriesThisItem >= MAX_ERROR_RETRIES_PER_ITEM || playableTracks.isEmpty()) {
+            return false
+        }
+        errorRetriesThisItem++
+        val absMs = computeAbsoluteTimeMs()
+        Log.w(AUDIO_TAG, "retrying after network error (#$errorRetriesThisItem) at ${formatAbs(absMs)}")
+        scope.launch {
+            delay(2_000L)
+            val current = player ?: return@launch
+            if (current !== p) return@launch
+            // playWhenReady is untouched, so this resumes only if the user hasn't paused.
+            current.prepare()
+            seekToAbsoluteTime(absMs / 1000.0)
+        }
+        return true
+    }
+
     private fun closeSessionForPause() {
+        stallRecoveryJob?.cancel()
+        stallRecoveryJob = null
         lastPausedAtMs = System.currentTimeMillis()
         val snapshot = captureSyncSnapshot() ?: return
         currentSessionId = null
@@ -590,6 +638,7 @@ class GlobalAudioManager(
 
                 playableTracks = builtTracks
                 silenceRecoveriesThisItem = 0
+                errorRetriesThisItem = 0
                 lastSilenceRecoveryAtMs = 0L
                 lastLoggedChapterIndex = -1
                 logSessionInfo(session, builtTracks, effectiveItem)
@@ -816,6 +865,8 @@ class GlobalAudioManager(
     }
 
     private suspend fun stopAndCloseSession() {
+        stallRecoveryJob?.cancel()
+        stallRecoveryJob = null
         cancelSleepTimer()
         val snapshot = captureSyncSnapshot()
         currentSessionId = null
@@ -1244,6 +1295,7 @@ class GlobalAudioManager(
         currentSessionId = null
         cancelSleepTimer()
         loadJob?.cancel()
+        stallRecoveryJob?.cancel()
         stopProgressTracking()
         releaseLoudnessEnhancer()
 
@@ -1309,6 +1361,8 @@ class GlobalAudioManager(
         private const val SILENCE_RECOVERY_COOLDOWN_MS = 30_000L
         private const val SILENCE_RECOVERY_REWIND_MS = 2_000L
         private const val SILENCE_MAX_RECOVERIES_PER_ITEM = 50
+        private const val STALL_RECOVERY_AFTER_MS = 12_000L
+        private const val MAX_ERROR_RETRIES_PER_ITEM = 20
         private const val SESSION_SYNC_INTERVAL_MS = 15_000L
         private const val PROGRESS_SYNC_INTERVAL_MS = 90_000L
         private const val SLEEP_FADE_SECONDS = 5L
