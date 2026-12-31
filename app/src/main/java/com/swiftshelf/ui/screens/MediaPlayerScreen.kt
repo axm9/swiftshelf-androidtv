@@ -1569,7 +1569,7 @@ private fun ChapterMenuOverlay(
         Card(
             modifier = Modifier
                 .padding(vertical = 24.dp)
-                .width(620.dp)
+                .width(740.dp)
                 .heightIn(max = 580.dp),
             shape = RoundedCornerShape(16.dp),
             colors = CardDefaults.cardColors(containerColor = Color(0xFF1A1A1A))
@@ -1581,9 +1581,10 @@ private fun ChapterMenuOverlay(
                     onDismiss = onDismiss
                 )
 
-                Spacer(modifier = Modifier.height(12.dp))
+                Spacer(modifier = Modifier.height(4.dp))
+                ChapterTableHeader(horizontalPadding = 14.dp, titleInset = 48.dp)
                 HorizontalDivider(color = Color.White.copy(alpha = 0.2f))
-                Spacer(modifier = Modifier.height(12.dp))
+                Spacer(modifier = Modifier.height(8.dp))
 
                 LazyColumn(
                     state = listState,
@@ -1697,14 +1698,7 @@ private fun ChapterMenuItem(
                 }
             }
 
-            // Chapter length, as on the book details page
-            chapter.end?.let { end ->
-                Text(
-                    text = formatTimeSeconds(end - (chapter.start ?: 0.0)),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = secondaryColor
-                )
-            }
+            ChapterTimeCells(chapter = chapter, color = secondaryColor)
         }
     }
 }
@@ -1721,7 +1715,7 @@ private fun formatTime(milliseconds: Long): String {
     }
 }
 
-private fun formatTimeSeconds(seconds: Double): String {
+internal fun formatTimeSeconds(seconds: Double): String {
     val totalSeconds = seconds.toLong().coerceAtLeast(0L)
     val hours = totalSeconds / 3600
     val minutes = (totalSeconds % 3600) / 60

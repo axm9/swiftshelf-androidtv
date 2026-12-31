@@ -7,6 +7,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -129,7 +130,20 @@ fun BookDetailsDialog(
                             item.media?.episodes?.sortedByDescending { it.publishedAt ?: 0L }.orEmpty()
                         }
 
+                        val listState = rememberLazyListState()
+                        val hasChapterTable = !(item.isPodcast && episodes.isNotEmpty()) &&
+                            chapters.isNotEmpty() && onPlayFromChapter != null
+                        // Keep the column labels in view once the in-list header (item 1) scrolls away
+                        val pinTableHeader by remember {
+                            derivedStateOf { listState.firstVisibleItemIndex > 1 }
+                        }
+                        if (hasChapterTable && pinTableHeader) {
+                            ChapterTableHeader(horizontalPadding = 12.dp, titleInset = 44.dp)
+                            HorizontalDivider(color = Color.White.copy(alpha = 0.2f))
+                        }
+
                         LazyColumn(
+                            state = listState,
                             modifier = Modifier.weight(1f),
                             verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
@@ -268,6 +282,9 @@ fun BookDetailsDialog(
                                     )
                                 }
                             } else if (chapters.isNotEmpty() && onPlayFromChapter != null) {
+                                item(key = "chapter_table_header") {
+                                    ChapterTableHeader(horizontalPadding = 12.dp, titleInset = 44.dp)
+                                }
                                 itemsIndexed(chapters) { index, chapter ->
                                     ChapterRow(
                                         index = index + 1,
@@ -513,18 +530,14 @@ private fun ChapterRow(
                     text = chapter.title ?: "Chapter $index",
                     style = MaterialTheme.typography.bodyMedium,
                     color = if (isFocused) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
             }
-            val durationSeconds = ((chapter.end ?: 0.0) - (chapter.start ?: 0.0)).toLong()
-            if (durationSeconds > 0) {
-                Text(
-                    text = formatDuration(durationSeconds),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = if (isFocused) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
+            ChapterTimeCells(
+                chapter = chapter,
+                color = if (isFocused) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant
+            )
         }
     }
 }
