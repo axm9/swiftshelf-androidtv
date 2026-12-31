@@ -348,8 +348,9 @@ class GlobalAudioManager(
 
     /**
      * Multi-file books switch to a new file at each chapter. If the player is still stuck loading
-     * after [STALL_RECOVERY_AFTER_MS], re-seek to the same spot, which opens a fresh request for the
-     * file (what a manual seek does).
+     * after [STALL_RECOVERY_AFTER_MS], reload at the same spot. A seek isn't enough: it keeps waiting
+     * on the hung request, while stop + prepare drops it and opens a new one. Both keep the position
+     * and the play/pause state.
      */
     private fun scheduleStallRecovery() {
         stallRecoveryJob?.cancel()
@@ -358,8 +359,9 @@ class GlobalAudioManager(
             val p = player ?: return@launch
             if (p.playWhenReady && !p.isPlaying && p.playbackState == Player.STATE_BUFFERING) {
                 val absMs = computeAbsoluteTimeMs()
-                Log.w(AUDIO_TAG, "still loading after ${STALL_RECOVERY_AFTER_MS}ms at ${formatAbs(absMs)} track=${p.currentMediaItemIndex}; re-seeking")
-                seekToAbsoluteTime(absMs / 1000.0)
+                Log.w(AUDIO_TAG, "still loading after ${STALL_RECOVERY_AFTER_MS}ms at ${formatAbs(absMs)} track=${p.currentMediaItemIndex}; reloading")
+                p.stop()
+                p.prepare()
                 scheduleStallRecovery()
             }
         }
