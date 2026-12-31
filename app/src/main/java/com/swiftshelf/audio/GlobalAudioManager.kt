@@ -69,6 +69,7 @@ class GlobalAudioManager(
     private var sleepTimerJob: Job? = null
     private var silenceWatchdogJob: Job? = null
     private var stallRecoveryJob: Job? = null
+    private var errorRetryJob: Job? = null
     private var errorRetriesThisItem: Int = 0
 
     // Silence watchdog / diagnostics state
@@ -372,12 +373,15 @@ class GlobalAudioManager(
             return false
         }
         errorRetriesThisItem++
-        val absMs = computeAbsoluteTimeMs()
-        Log.w(AUDIO_TAG, "retrying after network error (#$errorRetriesThisItem) at ${formatAbs(absMs)}")
-        scope.launch {
+        Log.w(AUDIO_TAG, "retrying after network error (#$errorRetriesThisItem) at ${formatAbs(computeAbsoluteTimeMs())}")
+        _loadingStatus.value = LoadingStatus.Buffering
+        errorRetryJob?.cancel()
+        errorRetryJob = scope.launch {
             delay(2_000L)
             val current = player ?: return@launch
             if (current !== p) return@launch
+            // Read the position now, not when the error happened: the user may have seeked since.
+            val absMs = computeAbsoluteTimeMs()
             // playWhenReady is untouched, so this resumes only if the user hasn't paused.
             current.prepare()
             seekToAbsoluteTime(absMs / 1000.0)
@@ -865,6 +869,9 @@ class GlobalAudioManager(
     }
 
     private suspend fun stopAndCloseSession() {
+        // A pending retry belongs to the old book; it must not touch the next one.
+        errorRetryJob?.cancel()
+        errorRetryJob = null
         stallRecoveryJob?.cancel()
         stallRecoveryJob = null
         cancelSleepTimer()
@@ -1295,6 +1302,7 @@ class GlobalAudioManager(
         currentSessionId = null
         cancelSleepTimer()
         loadJob?.cancel()
+        errorRetryJob?.cancel()
         stallRecoveryJob?.cancel()
         stopProgressTracking()
         releaseLoudnessEnhancer()
