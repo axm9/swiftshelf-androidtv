@@ -36,6 +36,8 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.tv.material3.DrawerValue as TvDrawerValue
 import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.NavigationDrawer
@@ -557,48 +559,58 @@ fun MainAppContent(viewModel: SwiftShelfViewModel) {
             val skipSilenceEnabled by viewModel.skipSilenceEnabled.collectAsState()
             val speechBoostDb by viewModel.speechBoostDb.collectAsState()
 
-            MediaPlayerScreen(
-                item = playerItem,
-                episode = currentEpisode,
-                isPlaying = isPlaying,
-                currentTimeMs = currentTimeMs,
-                durationMs = durationMs,
-                playbackSpeed = playbackSpeed,
-                skipBackwardSeconds = skipBackSec,
-                skipForwardSeconds = skipFwdSec,
-                oledBlackoutMinutes = oledBlackoutMins,
-                sleepTimerState = sleepTimerState,
-                loadingStatus = loadingStatus,
-                bookmarks = bookmarks,
-                queue = queue,
-                audioOutputMode = audioOutputMode,
-                skipSilenceEnabled = skipSilenceEnabled,
-                speechBoostDb = speechBoostDb,
-                hostUrl = hostUrl,
-                onDismiss = { showPlayer = false },
-                onPlayPause = viewModel::playPause,
-                onSkipBackward = viewModel::skipBackward,
-                onSkipForward = viewModel::skipForward,
-                onPreviousTrack = viewModel::previousTrack,
-                onNextTrack = viewModel::nextTrack,
-                onSpeedDecrease = viewModel::decreaseSpeed,
-                onSpeedIncrease = viewModel::increaseSpeed,
-                onSeek = viewModel::seekTo,
-                onSetSleepTimerMinutes = viewModel::setSleepTimerMinutes,
-                onSetSleepTimerEndOfChapter = viewModel::setSleepTimerEndOfChapter,
-                onCancelSleepTimer = viewModel::cancelSleepTimer,
-                onAddBookmark = { viewModel.addBookmarkAtCurrentTime() },
-                onDeleteBookmark = viewModel::deleteBookmark,
-                onPlayQueuedItem = { queued ->
-                    playerItem = queued
-                    viewModel.playQueuedItem(queued)
-                },
-                onRemoveFromQueue = viewModel::removeFromQueue,
-                onClearQueue = viewModel::clearQueue,
-                onAudioOutputModeChange = viewModel::updateAudioOutputMode,
-                onSkipSilenceToggle = viewModel::updateSkipSilenceEnabled,
-                onSpeechBoostChange = viewModel::updateSpeechBoostDb
-            )
+            // Its own window, so remote keys can never reach the page behind the player
+            Dialog(
+                onDismissRequest = { showPlayer = false },
+                properties = DialogProperties(
+                    dismissOnClickOutside = false,
+                    usePlatformDefaultWidth = false,
+                    decorFitsSystemWindows = false
+                )
+            ) {
+                MediaPlayerScreen(
+                    item = playerItem,
+                    episode = currentEpisode,
+                    isPlaying = isPlaying,
+                    currentTimeMs = currentTimeMs,
+                    durationMs = durationMs,
+                    playbackSpeed = playbackSpeed,
+                    skipBackwardSeconds = skipBackSec,
+                    skipForwardSeconds = skipFwdSec,
+                    oledBlackoutMinutes = oledBlackoutMins,
+                    sleepTimerState = sleepTimerState,
+                    loadingStatus = loadingStatus,
+                    bookmarks = bookmarks,
+                    queue = queue,
+                    audioOutputMode = audioOutputMode,
+                    skipSilenceEnabled = skipSilenceEnabled,
+                    speechBoostDb = speechBoostDb,
+                    hostUrl = hostUrl,
+                    onDismiss = { showPlayer = false },
+                    onPlayPause = viewModel::playPause,
+                    onSkipBackward = viewModel::skipBackward,
+                    onSkipForward = viewModel::skipForward,
+                    onPreviousTrack = viewModel::previousTrack,
+                    onNextTrack = viewModel::nextTrack,
+                    onSpeedDecrease = viewModel::decreaseSpeed,
+                    onSpeedIncrease = viewModel::increaseSpeed,
+                    onSeek = viewModel::seekTo,
+                    onSetSleepTimerMinutes = viewModel::setSleepTimerMinutes,
+                    onSetSleepTimerEndOfChapter = viewModel::setSleepTimerEndOfChapter,
+                    onCancelSleepTimer = viewModel::cancelSleepTimer,
+                    onAddBookmark = { viewModel.addBookmarkAtCurrentTime() },
+                    onDeleteBookmark = viewModel::deleteBookmark,
+                    onPlayQueuedItem = { queued ->
+                        playerItem = queued
+                        viewModel.playQueuedItem(queued)
+                    },
+                    onRemoveFromQueue = viewModel::removeFromQueue,
+                    onClearQueue = viewModel::clearQueue,
+                    onAudioOutputModeChange = viewModel::updateAudioOutputMode,
+                    onSkipSilenceToggle = viewModel::updateSkipSilenceEnabled,
+                    onSpeechBoostChange = viewModel::updateSpeechBoostDb
+                )
+            }
         }
 
         // Fullscreen EPUB Reader
