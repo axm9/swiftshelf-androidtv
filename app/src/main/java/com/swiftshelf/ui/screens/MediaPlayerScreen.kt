@@ -13,6 +13,7 @@ import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -326,10 +327,7 @@ fun MediaPlayerScreen(
                     currentTimeMs = currentTimeMs
                 )
                 currentChapter?.let { ch ->
-                    val chapterRemainingMs = ch.end?.let { endSec ->
-                        val rawMs = ((endSec * 1000.0).toLong() - currentTimeMs).coerceAtLeast(0L)
-                        (rawMs / playbackSpeed.coerceAtLeast(0.5f)).toLong()
-                    }
+                    val chapterRemainingMs = chapterRemainingMs(ch, currentTimeMs, playbackSpeed)
                     val chapterLabel = buildString {
                         append(ch.title ?: "Current Chapter")
                         if (chapterRemainingMs != null && chapterRemainingMs > 0L) {
@@ -517,8 +515,10 @@ fun MediaPlayerScreen(
             exit = fadeOut() + slideOutVertically { it / 2 }
         ) {
             ChapterMenuOverlay(
+                isOpen = showChapterMenu,
                 chapters = activeChapters,
                 currentTimeMs = currentTimeMs,
+                playbackSpeed = playbackSpeed,
                 onChapterClick = { chapter ->
                     chapter.start?.let { startTime ->
                         onSeek((startTime * 1000.0).toLong())
@@ -536,6 +536,7 @@ fun MediaPlayerScreen(
             exit = fadeOut()
         ) {
             BookmarksOverlay(
+                isOpen = showBookmarksMenu,
                 bookmarks = bookmarks,
                 currentTimeMs = currentTimeMs,
                 onAddBookmark = onAddBookmark,
@@ -555,6 +556,7 @@ fun MediaPlayerScreen(
             exit = fadeOut()
         ) {
             QueueOverlay(
+                isOpen = showQueueMenu,
                 queue = queue,
                 hostUrl = hostUrl,
                 onPlayItem = { queued ->
@@ -577,6 +579,7 @@ fun MediaPlayerScreen(
             exit = fadeOut()
         ) {
             AudioEnhancementOverlay(
+                isOpen = showAudioMenu,
                 audioOutputMode = audioOutputMode,
                 skipSilenceEnabled = skipSilenceEnabled,
                 speechBoostDb = speechBoostDb,
@@ -594,6 +597,7 @@ fun MediaPlayerScreen(
             exit = fadeOut()
         ) {
             SleepTimerOverlay(
+                isOpen = showSleepTimerMenu,
                 currentState = sleepTimerState,
                 hasChapters = activeChapters.isNotEmpty(),
                 onSelectMinutes = { mins ->
@@ -943,9 +947,9 @@ private fun TransportButton(
     }
 }
 
-@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 private fun BookmarksOverlay(
+    isOpen: Boolean,
     bookmarks: List<AudioBookmark>,
     currentTimeMs: Long,
     onAddBookmark: () -> Unit,
@@ -955,19 +959,7 @@ private fun BookmarksOverlay(
 ) {
     val addFocusRequester = remember { FocusRequester() }
 
-    LaunchedEffect(Unit) {
-        delay(100)
-        try { addFocusRequester.requestFocus() } catch (_: IllegalStateException) {}
-    }
-
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.78f))
-            .focusProperties { exit = { FocusRequester.Cancel } }
-            .focusGroup(),
-        contentAlignment = Alignment.Center
-    ) {
+    PlayerOverlay(isOpen = isOpen, initialFocusRequester = addFocusRequester) {
         Card(
             modifier = Modifier.width(620.dp).heightIn(max = 560.dp),
             shape = RoundedCornerShape(16.dp),
@@ -1073,9 +1065,9 @@ private fun BookmarksOverlay(
     }
 }
 
-@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 private fun QueueOverlay(
+    isOpen: Boolean,
     queue: List<LibraryItem>,
     hostUrl: String,
     onPlayItem: (LibraryItem) -> Unit,
@@ -1085,19 +1077,7 @@ private fun QueueOverlay(
 ) {
     val firstFocusRequester = remember { FocusRequester() }
 
-    LaunchedEffect(Unit) {
-        delay(100)
-        try { firstFocusRequester.requestFocus() } catch (_: IllegalStateException) {}
-    }
-
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.78f))
-            .focusProperties { exit = { FocusRequester.Cancel } }
-            .focusGroup(),
-        contentAlignment = Alignment.Center
-    ) {
+    PlayerOverlay(isOpen = isOpen, initialFocusRequester = firstFocusRequester) {
         Card(
             modifier = Modifier.width(620.dp).heightIn(max = 560.dp),
             shape = RoundedCornerShape(16.dp),
@@ -1110,6 +1090,7 @@ private fun QueueOverlay(
                 OverlayHeader(
                     icon = Icons.AutoMirrored.Filled.QueueMusic,
                     title = "Up Next Queue (${queue.size})",
+                    closeFocusRequester = if (queue.isEmpty()) firstFocusRequester else null,
                     onDismiss = onDismiss
                 )
 
@@ -1213,9 +1194,9 @@ private fun QueueOverlay(
     }
 }
 
-@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 private fun AudioEnhancementOverlay(
+    isOpen: Boolean,
     audioOutputMode: AudioOutputMode,
     skipSilenceEnabled: Boolean,
     speechBoostDb: Int,
@@ -1227,19 +1208,7 @@ private fun AudioEnhancementOverlay(
     val firstFocusRequester = remember { FocusRequester() }
     val isPassthrough = audioOutputMode == AudioOutputMode.PASSTHROUGH
 
-    LaunchedEffect(Unit) {
-        delay(100)
-        try { firstFocusRequester.requestFocus() } catch (_: IllegalStateException) {}
-    }
-
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.78f))
-            .focusProperties { exit = { FocusRequester.Cancel } }
-            .focusGroup(),
-        contentAlignment = Alignment.Center
-    ) {
+    PlayerOverlay(isOpen = isOpen, initialFocusRequester = firstFocusRequester) {
         Card(
             modifier = Modifier.width(560.dp),
             shape = RoundedCornerShape(16.dp),
@@ -1392,10 +1361,52 @@ private fun AudioEnhancementOverlay(
     }
 }
 
+/**
+ * Full-screen scrim behind a player menu. Keeps D-pad focus inside the menu while it is open, and
+ * takes it back if the focused row disappears (e.g. a deleted bookmark).
+ *
+ * The trap must open as soon as the menu starts closing: a trap that still holds focus during the
+ * exit animation rejects the player's own focus request, and focus is then lost with the menu.
+ */
+@OptIn(ExperimentalComposeUiApi::class)
+@Composable
+private fun PlayerOverlay(
+    isOpen: Boolean,
+    initialFocusRequester: FocusRequester,
+    content: @Composable BoxScope.() -> Unit
+) {
+    var hasFocus by remember { mutableStateOf(false) }
+
+    LaunchedEffect(isOpen, hasFocus) {
+        if (isOpen && !hasFocus) {
+            delay(100)
+            try {
+                initialFocusRequester.requestFocus()
+            } catch (_: IllegalStateException) {
+                // Focus target not attached yet
+            }
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.78f))
+            .onFocusChanged { hasFocus = it.hasFocus }
+            .focusProperties {
+                exit = { if (isOpen) FocusRequester.Cancel else FocusRequester.Default }
+            }
+            .focusGroup(),
+        contentAlignment = Alignment.Center,
+        content = content
+    )
+}
+
 @Composable
 private fun OverlayHeader(
     icon: ImageVector,
     title: String,
+    closeFocusRequester: FocusRequester? = null,
     onDismiss: () -> Unit
 ) {
     Row(
@@ -1420,6 +1431,7 @@ private fun OverlayHeader(
             onClick = onDismiss,
             modifier = Modifier
                 .size(36.dp)
+                .then(closeFocusRequester?.let { Modifier.focusRequester(it) } ?: Modifier)
                 .onFocusChanged { closeFocused = it.isFocused },
             shape = CircleShape,
             color = if (closeFocused) MaterialTheme.colorScheme.primary else Color.Transparent,
@@ -1432,9 +1444,9 @@ private fun OverlayHeader(
     }
 }
 
-@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 private fun SleepTimerOverlay(
+    isOpen: Boolean,
     currentState: GlobalAudioManager.SleepTimerState,
     hasChapters: Boolean,
     onSelectMinutes: (Int) -> Unit,
@@ -1445,25 +1457,7 @@ private fun SleepTimerOverlay(
     val firstFocusRequester = remember { FocusRequester() }
     val minuteOptions = listOf(15, 30, 45, 60)
 
-    LaunchedEffect(Unit) {
-        delay(100)
-        try {
-            firstFocusRequester.requestFocus()
-        } catch (_: IllegalStateException) {
-            // Not attached yet
-        }
-    }
-
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.78f))
-            .focusProperties {
-                exit = { FocusRequester.Cancel }
-            }
-            .focusGroup(),
-        contentAlignment = Alignment.Center
-    ) {
+    PlayerOverlay(isOpen = isOpen, initialFocusRequester = firstFocusRequester) {
         Card(
             modifier = Modifier.width(440.dp),
             shape = RoundedCornerShape(16.dp),
@@ -1552,40 +1546,29 @@ private fun SleepTimerOptionRow(
     }
 }
 
-@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 private fun ChapterMenuOverlay(
+    isOpen: Boolean,
     chapters: List<Chapter>,
     currentTimeMs: Long,
+    playbackSpeed: Float,
     onChapterClick: (Chapter) -> Unit,
     onDismiss: () -> Unit
 ) {
     val currentTimeSeconds = currentTimeMs / 1000.0
-    val firstChapterFocusRequester = remember { FocusRequester() }
-
-    LaunchedEffect(Unit) {
-        if (chapters.isNotEmpty()) {
-            delay(100)
-            try {
-                firstChapterFocusRequester.requestFocus()
-            } catch (_: IllegalStateException) {
-                // Focus target not attached yet
-            }
-        }
+    // Open on the chapter that is playing, with a little context above it
+    val initialIndex = remember {
+        chapters.indexOfLast { (it.start ?: 0.0) <= currentTimeSeconds }.coerceAtLeast(0)
     }
+    val initialFocusRequester = remember { FocusRequester() }
+    val listState = rememberLazyListState(
+        initialFirstVisibleItemIndex = (initialIndex - 2).coerceAtLeast(0)
+    )
 
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.75f))
-            .focusProperties {
-                exit = { FocusRequester.Cancel }
-            }
-            .focusGroup(),
-        contentAlignment = Alignment.Center
-    ) {
+    PlayerOverlay(isOpen = isOpen, initialFocusRequester = initialFocusRequester) {
         Card(
             modifier = Modifier
+                .padding(vertical = 24.dp)
                 .width(620.dp)
                 .heightIn(max = 580.dp),
             shape = RoundedCornerShape(16.dp),
@@ -1602,7 +1585,10 @@ private fun ChapterMenuOverlay(
                 HorizontalDivider(color = Color.White.copy(alpha = 0.2f))
                 Spacer(modifier = Modifier.height(12.dp))
 
-                LazyColumn(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                LazyColumn(
+                    state = listState,
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
                     itemsIndexed(chapters) { index, chapter ->
                         val chapterStart = chapter.start ?: 0.0
                         val chapterEnd = chapter.end ?: Double.MAX_VALUE
@@ -1612,7 +1598,12 @@ private fun ChapterMenuOverlay(
                             chapter = chapter,
                             index = index + 1,
                             isCurrentChapter = isCurrentChapter,
-                            firstFocusRequester = if (index == 0) firstChapterFocusRequester else null,
+                            remainingMs = if (isCurrentChapter) {
+                                chapterRemainingMs(chapter, currentTimeMs, playbackSpeed)
+                            } else {
+                                null
+                            },
+                            focusRequester = if (index == initialIndex) initialFocusRequester else null,
                             onClick = { onChapterClick(chapter) }
                         )
                     }
@@ -1627,25 +1618,29 @@ private fun ChapterMenuItem(
     chapter: Chapter,
     index: Int,
     isCurrentChapter: Boolean,
-    firstFocusRequester: FocusRequester? = null,
+    remainingMs: Long?,
+    focusRequester: FocusRequester? = null,
     onClick: () -> Unit
 ) {
     var isFocused by remember { mutableStateOf(false) }
 
-    val backgroundColor = when {
-        isFocused -> MaterialTheme.colorScheme.primary
-        isCurrentChapter -> MaterialTheme.colorScheme.primary.copy(alpha = 0.3f)
-        else -> Color.Transparent
+    // Only the focused row is filled. The playing chapter is marked by an icon and colored text, so
+    // the two can't be mistaken for each other.
+    val accentColor = when {
+        isFocused -> MaterialTheme.colorScheme.onPrimary
+        isCurrentChapter -> MaterialTheme.colorScheme.primary
+        else -> Color.White
     }
+    val secondaryColor = if (isFocused || isCurrentChapter) accentColor else Color.LightGray
 
     Surface(
         onClick = onClick,
         modifier = Modifier
             .fillMaxWidth()
-            .then(if (firstFocusRequester != null) Modifier.focusRequester(firstFocusRequester) else Modifier)
+            .then(focusRequester?.let { Modifier.focusRequester(it) } ?: Modifier)
             .onFocusChanged { isFocused = it.isFocused },
         shape = RoundedCornerShape(8.dp),
-        color = backgroundColor,
+        color = if (isFocused) MaterialTheme.colorScheme.primary else Color.Transparent,
         border = if (isFocused) BorderStroke(2.dp, Color.White) else null
     ) {
         Row(
@@ -1660,12 +1655,22 @@ private fun ChapterMenuItem(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(16.dp)
             ) {
-                Text(
-                    text = "$index",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = if (isCurrentChapter || isFocused) Color.White else Color.Gray,
-                    modifier = Modifier.width(32.dp)
-                )
+                Box(modifier = Modifier.width(32.dp)) {
+                    if (isCurrentChapter) {
+                        Icon(
+                            imageVector = Icons.Default.GraphicEq,
+                            contentDescription = null,
+                            tint = accentColor,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    } else {
+                        Text(
+                            text = "$index",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = secondaryColor
+                        )
+                    }
+                }
 
                 Column {
                     Text(
@@ -1673,26 +1678,31 @@ private fun ChapterMenuItem(
                         style = MaterialTheme.typography.bodyLarge.copy(
                             fontWeight = if (isCurrentChapter) FontWeight.Bold else FontWeight.Normal
                         ),
-                        color = Color.White,
+                        color = accentColor,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
 
                     if (isCurrentChapter) {
                         Text(
-                            text = "Now Playing",
+                            text = if (remainingMs != null && remainingMs > 0L) {
+                                "Now Playing • ${formatTime(remainingMs)} left"
+                            } else {
+                                "Now Playing"
+                            },
                             style = MaterialTheme.typography.bodySmall,
-                            color = if (isFocused) Color.White.copy(alpha = 0.85f) else MaterialTheme.colorScheme.primary
+                            color = accentColor
                         )
                     }
                 }
             }
 
-            chapter.start?.let { startTime ->
+            // Chapter length, as on the book details page
+            chapter.end?.let { end ->
                 Text(
-                    text = formatTimeSeconds(startTime),
+                    text = formatTimeSeconds(end - (chapter.start ?: 0.0)),
                     style = MaterialTheme.typography.bodyMedium,
-                    color = if (isFocused) Color.White else Color.Gray
+                    color = secondaryColor
                 )
             }
         }
@@ -1722,6 +1732,13 @@ private fun formatTimeSeconds(seconds: Double): String {
         String.format(Locale.US, "%d:%02d", minutes, secs)
     }
 }
+
+/** Listening time left in [chapter] at the current speed, or null if the chapter has no end time. */
+private fun chapterRemainingMs(chapter: Chapter, currentTimeMs: Long, playbackSpeed: Float): Long? =
+    chapter.end?.let { endSec ->
+        val rawMs = ((endSec * 1000.0).toLong() - currentTimeMs).coerceAtLeast(0L)
+        (rawMs / playbackSpeed.coerceAtLeast(0.5f)).toLong()
+    }
 
 private fun findCurrentChapter(chapters: List<Chapter>?, currentTimeMs: Long): Chapter? {
     if (chapters.isNullOrEmpty()) return null
